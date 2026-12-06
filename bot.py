@@ -40,7 +40,6 @@ ALLOWED_OPERATORS = {
 }
 
 def safe_eval(node):
-    """해킹 위험이 없는 안전한 사칙연산 계산 함수"""
     if isinstance(node, ast.Expression):
         return safe_eval(node.body)
     elif isinstance(node, ast.Constant):
@@ -342,6 +341,103 @@ async def get_roblox_user_info(username: str):
     }
 
 
+# ==================== 스마트 계산기 뷰 ====================
+class CalcButton(discord.ui.Button):
+    def __init__(self, label, style, row, value=None):
+        super().__init__(label=label, style=style, row=row)
+        self.value = value if value is not None else label
+
+    async def callback(self, interaction: discord.Interaction):
+        view: CalculatorView = self.view
+        view.update_expression(self.value)
+        await interaction.response.edit_message(embed=view.get_embed(), view=view)
+
+
+class CalculatorView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=600) # 10분간 유지
+        self.expression = ""
+        self.result = ""
+
+        # 1행: 괄호, 나머지, 클리어, 백스페이스
+        self.add_item(CalcButton("(", discord.ButtonStyle.secondary, 0))
+        self.add_item(CalcButton(")", discord.ButtonStyle.secondary, 0))
+        self.add_item(CalcButton("%", discord.ButtonStyle.secondary, 0))
+        self.add_item(CalcButton("⌫", discord.ButtonStyle.primary, 0, "DEL"))
+        self.add_item(CalcButton("C", discord.ButtonStyle.danger, 0, "C"))
+
+        # 2행: 숫자 7,8,9, 나누기, 제곱
+        self.add_item(CalcButton("7", discord.ButtonStyle.secondary, 1))
+        self.add_item(CalcButton("8", discord.ButtonStyle.secondary, 1))
+        self.add_item(CalcButton("9", discord.ButtonStyle.secondary, 1))
+        self.add_item(CalcButton("÷", discord.ButtonStyle.primary, 1, "/"))
+        self.add_item(CalcButton("^", discord.ButtonStyle.primary, 1, "**"))
+
+        # 3행: 숫자 4,5,6, 곱하기, 더하기
+        self.add_item(CalcButton("4", discord.ButtonStyle.secondary, 2))
+        self.add_item(CalcButton("5", discord.ButtonStyle.secondary, 2))
+        self.add_item(CalcButton("6", discord.ButtonStyle.secondary, 2))
+        self.add_item(CalcButton("×", discord.ButtonStyle.primary, 2, "*"))
+        self.add_item(CalcButton("+", discord.ButtonStyle.primary, 2))
+
+        # 4행: 숫자 1,2,3, 빼기, 소수점
+        self.add_item(CalcButton("1", discord.ButtonStyle.secondary, 3))
+        self.add_item(CalcButton("2", discord.ButtonStyle.secondary, 3))
+        self.add_item(CalcButton("3", discord.ButtonStyle.secondary, 3))
+        self.add_item(CalcButton("-", discord.ButtonStyle.primary, 3))
+        self.add_item(CalcButton(".", discord.ButtonStyle.secondary, 3))
+
+        # 5행: 0, 00, 000, =(결과), =(결과)
+        self.add_item(CalcButton("0", discord.ButtonStyle.secondary, 4))
+        self.add_item(CalcButton("00", discord.ButtonStyle.secondary, 4))
+        self.add_item(CalcButton("000", discord.ButtonStyle.secondary, 4))
+        self.add_item(CalcButton("=", discord.ButtonStyle.success, 4))
+        self.add_item(CalcButton("=", discord.ButtonStyle.success, 4))
+
+    def update_expression(self, value):
+        if value == "C":
+            self.expression = ""
+            self.result = ""
+        elif value == "DEL":
+            self.expression = self.expression[:-1]
+        elif value == "=":
+            if not self.expression:
+                return
+            try:
+                parsed = ast.parse(self.expression, mode='eval')
+                res = safe_eval(parsed)
+                
+                if isinstance(res, float) and res.is_integer():
+                    res = int(res)
+                elif isinstance(res, float):
+                    res = round(res, 4)
+                    
+                self.result = str(res)
+                self.expression = str(res) # 계산 후 이어서 연산 가능하게
+            except ZeroDivisionError:
+                self.result = "0으로 나눌 수 없음"
+            except Exception:
+                self.result = "잘못된 수식"
+        else:
+            self.expression += value
+
+    def get_embed(self) -> discord.Embed:
+        expr = self.expression if self.expression else "0"
+        
+        # 디스코드 마크다운 적용
+        desc = f"```\n{expr}\n```"
+        if self.result:
+            desc += f"\n✨ **결과:** `{self.result}`"
+            
+        embed = discord.Embed(
+            title="🧮 스마트 계산기",
+            description=desc,
+            color=0x3498DB
+        )
+        embed.set_footer(text="내 화면에만 보이는 계산기입니다. (10분 후 만료)")
+        return embed
+
+
 # ==================== 모달 ====================
 class ItemModal(discord.ui.Modal, title="🔍 한정판 아이템 시세 조회"):
     item_id_input = discord.ui.TextInput(label="아이템 ID", placeholder="예: 10159600649", required=True)
@@ -422,39 +518,6 @@ class FeeCalcModal(discord.ui.Modal, title="🏷️ 30% 수수료 계산기"):
         embed.add_field(name="✨ 실수령액 (70%)", value=f"**`{received:,} R$`**", inline=False)
         
         await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-# 💡 [신규] 일반 계산기 모달
-class GeneralCalcModal(discord.ui.Modal, title="🧮 일반 계산기"):
-    expr_input = discord.ui.TextInput(
-        label="계산할 수식 입력", 
-        placeholder="예: (1000 + 500) * 1.3", 
-        required=True
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        expr = self.expr_input.value.strip()
-        try:
-            # 안전한 파서로 계산
-            parsed = ast.parse(expr, mode='eval')
-            result = safe_eval(parsed)
-            
-            # 결과가 정수로 딱 떨어지면 int로 변환, 아니면 float 유지
-            if isinstance(result, float) and result.is_integer():
-                result = int(result)
-            elif isinstance(result, float):
-                result = round(result, 4) # 소수점 4자리까지 반올림
-
-            embed = discord.Embed(title="🧮 계산 결과", color=0x3498DB)
-            embed.add_field(name="📝 입력한 수식", value=f"`{expr}`", inline=False)
-            embed.add_field(name="✨ 결과값", value=f"**`{result}`**", inline=False)
-            
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-
-        except ZeroDivisionError:
-            await interaction.response.send_message("❌ 0으로 나눌 수 없습니다.", ephemeral=True)
-        except Exception:
-            await interaction.response.send_message("❌ 올바른 수식이 아닙니다. (숫자와 +, -, *, /, %, ** 만 지원)", ephemeral=True)
 
 
 class ExchangeRateModal(discord.ui.Modal, title="⚙️ 환율 설정 (관리자 전용)"):
@@ -672,10 +735,11 @@ class TradeCalcView(discord.ui.View):
     async def f(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(FeeCalcModal())
 
-    # 💡 [신규 추가] 일반 계산기 버튼
     @discord.ui.button(label="일반 계산기", style=discord.ButtonStyle.primary, emoji="🧮", custom_id="calc_normal", row=1)
     async def normal_calc(self, i: discord.Interaction, b: discord.ui.Button):
-        await i.response.send_modal(GeneralCalcModal())
+        # 임시 메시지(ephemeral)로 내 화면에만 계산기 띄우기
+        view = CalculatorView()
+        await i.response.send_message(embed=view.get_embed(), view=view, ephemeral=True)
 
     @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.secondary, emoji="⚙️", custom_id="calc_rate", row=1)
     async def sr(self, i: discord.Interaction, b: discord.ui.Button):
