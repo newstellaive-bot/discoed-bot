@@ -8,7 +8,6 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-# 💡 [추가] 구글 Gemini AI 라이브러리
 import google.generativeai as genai
 
 # ==================== 상수 ====================
@@ -36,14 +35,13 @@ CURRENT_RATE = {
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    # 성격 부여 (프롬프트 설정)
     ai_model = genai.GenerativeModel(
         model_name='gemini-1.5-flash',
         system_instruction="당신의 이름은 '주리'입니다. 디스코드 서버에서 유저들과 대화하는 친절하고 귀여운 AI 비서입니다. 항상 한국어로 자연스럽고 다정하게 대답해 주세요. 너무 길지 않게 핵심만 말해주세요."
     )
 else:
     ai_model = None
-    print("경고: GEMINI_API_KEY 환경 변수가 없어 AI 기능이 비활성화됩니다.")
+    print("🚨 경고: GEMINI_API_KEY 환경 변수가 없어 AI 기능이 비활성화됩니다.")
 
 # ==================== 안전한 수학 계산기 파서 ====================
 ALLOWED_OPERATORS = {
@@ -261,7 +259,7 @@ async def get_roblox_user_info(username: str):
     thumb_url = await get_roblox_avatar(user_id, session)
     return {"user_id": user_id, "name": name, "display_name": display_name, "created_at": created_at, "past_names": past_names, "thumb_url": thumb_url}
 
-# ==================== UI (계산기 / 모달) ====================
+# ==================== UI ====================
 class CalcButton(discord.ui.Button):
     def __init__(self, label, style, row, value=None):
         super().__init__(label=label, style=style, row=row)
@@ -276,30 +274,29 @@ class CalculatorView(discord.ui.View):
         super().__init__(timeout=600)
         self.expression = ""
         self.result = ""
-        # Row 0
         self.add_item(CalcButton("(", discord.ButtonStyle.secondary, 0))
         self.add_item(CalcButton(")", discord.ButtonStyle.secondary, 0))
         self.add_item(CalcButton("⌫", discord.ButtonStyle.primary, 0, "DEL"))
         self.add_item(CalcButton("C", discord.ButtonStyle.danger, 0, "C"))
-        # Row 1
+        
         self.add_item(CalcButton("7", discord.ButtonStyle.secondary, 1))
         self.add_item(CalcButton("8", discord.ButtonStyle.secondary, 1))
         self.add_item(CalcButton("9", discord.ButtonStyle.secondary, 1))
         self.add_item(CalcButton("÷", discord.ButtonStyle.primary, 1, "/"))
         self.add_item(CalcButton("^", discord.ButtonStyle.primary, 1, "**"))
-        # Row 2
+        
         self.add_item(CalcButton("4", discord.ButtonStyle.secondary, 2))
         self.add_item(CalcButton("5", discord.ButtonStyle.secondary, 2))
         self.add_item(CalcButton("6", discord.ButtonStyle.secondary, 2))
         self.add_item(CalcButton("×", discord.ButtonStyle.primary, 2, "*"))
         self.add_item(CalcButton("+", discord.ButtonStyle.primary, 2))
-        # Row 3
+        
         self.add_item(CalcButton("1", discord.ButtonStyle.secondary, 3))
         self.add_item(CalcButton("2", discord.ButtonStyle.secondary, 3))
         self.add_item(CalcButton("3", discord.ButtonStyle.secondary, 3))
         self.add_item(CalcButton("-", discord.ButtonStyle.primary, 3))
         self.add_item(CalcButton(".", discord.ButtonStyle.secondary, 3))
-        # Row 4
+        
         self.add_item(CalcButton("0", discord.ButtonStyle.secondary, 4))
         self.add_item(CalcButton("00", discord.ButtonStyle.secondary, 4))
         self.add_item(CalcButton("000", discord.ButtonStyle.secondary, 4))
@@ -569,46 +566,44 @@ async def on_command_error(ctx: commands.Context, error: Exception):
         msg = await ctx.send(f"❌ 사용법이 잘못되었습니다. `!{cmd}` 형식을 확인해주세요.")
         return await _safe_delete(msg)
 
-# 💡 [추가] 채팅 메시지 감지 및 AI 반응 이벤트
+# 💡 [수정됨] AI 대답 및 에러 핸들링 강화
 @bot.event
 async def on_message(message: discord.Message):
-    # 봇 자신이 보낸 메시지나 다른 봇의 메시지는 무시
     if message.author.bot:
         return
 
-    # 기존 명령어(!로벅스 등) 처리가 무시되지 않도록 필수 호출
     await bot.process_commands(message)
 
-    # "주리"라는 단어가 포함되어 있는지 확인
     if "주리" in message.content:
-        # AI 모델이 준비되지 않았으면 패스
         if not ai_model:
+            await message.reply("❌ AI 기능이 비활성화되어 있습니다. (GEMINI_API_KEY 누락)")
             return
             
-        # "주리"를 제외한 나머지 질문 추출
         question = message.content.replace("주리", "").strip()
 
-        # 그냥 "주리"만 불렀을 경우
         if not question:
             await message.reply("네, 불렀어요? 🐰 무엇이든 물어보세요!")
             return
 
-        # AI가 대답을 생성하는 동안 '...' 표시가 뜨도록 설정
         async with message.channel.typing():
             try:
-                # 구글 Gemini AI 호출 (봇이 멈추지 않도록 비동기 처리)
                 response = await asyncio.to_thread(ai_model.generate_content, question)
-                reply_text = response.text
+                
+                # 안전 필터 등으로 인해 응답이 비어있을 경우 방어
+                if not response.text:
+                    await message.reply("⚠️ 대답을 생성할 수 없는 질문입니다. (안전 필터 작동)")
+                    return
 
-                # 디스코드 글자수 제한(2000자) 방어
+                reply_text = response.text
                 if len(reply_text) > 1990:
                     reply_text = reply_text[:1990] + "..."
-
-                # 대답 전송
                 await message.reply(reply_text)
+                
             except Exception as e:
-                print(f"[AI Error] {e}")
-                await message.reply("❌ 미안해요, 지금은 대답을 생각하지 못했어요. (API 오류)")
+                error_str = str(e)
+                print(f"[AI Error] {error_str}")
+                # 🚨 에러 원인을 디스코드 채팅창에 그대로 출력해서 확인할 수 있게 함
+                await message.reply(f"❌ **AI 오류 발생**\n-# 상세 원인: `{error_str[:500]}`\n-# Railway `Variables`에 `GEMINI_API_KEY`가 정확히 입력되었는지 확인해주세요.")
 
 # ==================== 기존 명령어들 ====================
 @bot.command(name="인증")
