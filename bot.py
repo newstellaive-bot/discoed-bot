@@ -1,4 +1,6 @@
 import os
+import ast
+import operator as op
 from datetime import datetime
 
 import aiohttp
@@ -17,16 +19,46 @@ intents.message_content = True
 intents.members = True
 
 # ==================== 런타임 상태 ====================
-korean_tiers: dict = {}         # {rank(int): roblox_id(str)}
-tier_message_ids: dict = {}     # {channel_id: message_id}
+korean_tiers: dict = {}         
+tier_message_ids: dict = {}     
 _bot_session = None             
 
-# 실시간 환율 정보 (기본값: 10,000원 = 1,250 R$)
 CURRENT_RATE = {
     "krw": 10000,
     "robux": 1250
 }
 
+# ==================== 안전한 수학 계산기 파서 ====================
+ALLOWED_OPERATORS = {
+    ast.Add: op.add,
+    ast.Sub: op.sub,
+    ast.Mult: op.mul,
+    ast.Div: op.truediv,
+    ast.Pow: op.pow,
+    ast.Mod: op.mod,
+    ast.USub: op.neg,
+}
+
+def safe_eval(node):
+    """해킹 위험이 없는 안전한 사칙연산 계산 함수"""
+    if isinstance(node, ast.Expression):
+        return safe_eval(node.body)
+    elif isinstance(node, ast.Constant):
+        if isinstance(node.value, (int, float)):
+            return node.value
+        raise ValueError("숫자만 입력 가능합니다.")
+    elif isinstance(node, ast.BinOp):
+        if type(node.op) not in ALLOWED_OPERATORS:
+            raise ValueError("지원하지 않는 연산자입니다.")
+        return ALLOWED_OPERATORS[type(node.op)](safe_eval(node.left), safe_eval(node.right))
+    elif isinstance(node, ast.UnaryOp):
+        if type(node.op) not in ALLOWED_OPERATORS:
+            raise ValueError("지원하지 않는 연산자입니다.")
+        return ALLOWED_OPERATORS[type(node.op)](safe_eval(node.operand))
+    else:
+        raise ValueError("올바른 수식이 아닙니다.")
+
+# ==================== API / 데이터 유틸 ====================
 def _get_session() -> aiohttp.ClientSession:
     global _bot_session
     if _bot_session is None or _bot_session.closed:
@@ -41,7 +73,6 @@ async def _close_session():
         _bot_session = None
 
 
-# ==================== 유틸 ====================
 async def _safe_delete(msg: discord.Message, delay: float = 4.0):
     try:
         await msg.delete(delay=delay)
@@ -163,7 +194,7 @@ def build_robux_embed() -> discord.Embed:
         value=f"**{CURRENT_RATE['krw']:,}원** = **{CURRENT_RATE['robux']:,} R$**", 
         inline=False
     )
-    embed.set_footer(text="💡 30% 수수료 계산기로 실수령액을 확인해보세요.")
+    embed.set_footer(text="💡 30% 수수료 계산기 및 일반 계산기를 지원합니다.")
     return embed
 
 # ==================== Roblox / Rolimons API ====================
@@ -393,6 +424,39 @@ class FeeCalcModal(discord.ui.Modal, title="🏷️ 30% 수수료 계산기"):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+# 💡 [신규] 일반 계산기 모달
+class GeneralCalcModal(discord.ui.Modal, title="🧮 일반 계산기"):
+    expr_input = discord.ui.TextInput(
+        label="계산할 수식 입력", 
+        placeholder="예: (1000 + 500) * 1.3", 
+        required=True
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        expr = self.expr_input.value.strip()
+        try:
+            # 안전한 파서로 계산
+            parsed = ast.parse(expr, mode='eval')
+            result = safe_eval(parsed)
+            
+            # 결과가 정수로 딱 떨어지면 int로 변환, 아니면 float 유지
+            if isinstance(result, float) and result.is_integer():
+                result = int(result)
+            elif isinstance(result, float):
+                result = round(result, 4) # 소수점 4자리까지 반올림
+
+            embed = discord.Embed(title="🧮 계산 결과", color=0x3498DB)
+            embed.add_field(name="📝 입력한 수식", value=f"`{expr}`", inline=False)
+            embed.add_field(name="✨ 결과값", value=f"**`{result}`**", inline=False)
+            
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        except ZeroDivisionError:
+            await interaction.response.send_message("❌ 0으로 나눌 수 없습니다.", ephemeral=True)
+        except Exception:
+            await interaction.response.send_message("❌ 올바른 수식이 아닙니다. (숫자와 +, -, *, /, %, ** 만 지원)", ephemeral=True)
+
+
 class ExchangeRateModal(discord.ui.Modal, title="⚙️ 환율 설정 (관리자 전용)"):
     krw_input = discord.ui.TextInput(label="기준 원화 (KRW)", placeholder="예: 10000", default="10000", required=True)
     robux_input = discord.ui.TextInput(label="해당 원화당 로벅스 (R$)", placeholder="예: 1250", default="1250", required=True)
@@ -410,14 +474,11 @@ class ExchangeRateModal(discord.ui.Modal, title="⚙️ 환율 설정 (관리자
         if krw <= 0 or robux <= 0:
             return await interaction.response.send_message("❌ 0보다 큰 숫자를 입력해주세요.", ephemeral=True)
 
-        # 전역 변수 업데이트
         CURRENT_RATE["krw"] = krw
         CURRENT_RATE["robux"] = robux
 
-        # 타임아웃 에러 방지를 위해 응답 먼저 연기 (defer)
         await interaction.response.defer(ephemeral=True)
 
-        # 채널에 있는 패널 즉시 업데이트
         try:
             new_embed = build_robux_embed()
             await interaction.message.edit(embed=new_embed)
@@ -611,7 +672,12 @@ class TradeCalcView(discord.ui.View):
     async def f(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(FeeCalcModal())
 
-    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.primary, emoji="⚙️", custom_id="calc_rate", row=1)
+    # 💡 [신규 추가] 일반 계산기 버튼
+    @discord.ui.button(label="일반 계산기", style=discord.ButtonStyle.primary, emoji="🧮", custom_id="calc_normal", row=1)
+    async def normal_calc(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(GeneralCalcModal())
+
+    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.secondary, emoji="⚙️", custom_id="calc_rate", row=1)
     async def sr(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(ExchangeRateModal())
 
