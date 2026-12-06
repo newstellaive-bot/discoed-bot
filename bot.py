@@ -359,7 +359,7 @@ class CalculatorView(discord.ui.View):
         self.expression = ""
         self.result = ""
 
-        # 1행: 괄호, 클리어, 백스페이스 (4개로 정렬)
+        # 1행: 괄호, 클리어, 백스페이스
         self.add_item(CalcButton("(", discord.ButtonStyle.secondary, 0))
         self.add_item(CalcButton(")", discord.ButtonStyle.secondary, 0))
         self.add_item(CalcButton("⌫", discord.ButtonStyle.primary, 0, "DEL"))
@@ -412,7 +412,7 @@ class CalculatorView(discord.ui.View):
                     res = round(res, 4)
                     
                 self.result = str(res)
-                self.expression = str(res) # 계산 후 이어서 연산 가능하게
+                self.expression = str(res)
             except ZeroDivisionError:
                 self.result = "0으로 나눌 수 없음"
             except Exception:
@@ -786,6 +786,10 @@ async def on_command_error(ctx: commands.Context, error: Exception):
     if isinstance(error, commands.CommandNotFound):
         return
 
+    if isinstance(error, commands.CommandOnCooldown):
+        # 쿨타임 에러는 조용히 무시 (도배 방지)
+        return
+
     if isinstance(error, commands.MissingPermissions):
         try:
             await ctx.message.delete()
@@ -914,12 +918,23 @@ async def cmd_tier_clear(ctx: commands.Context):
     await _safe_delete(msg)
 
 
+# 💡 중복 방지 패널 명령어
 @bot.command(name="로벅스")
+@commands.cooldown(1, 3, commands.BucketType.channel) # 3초에 1번만 허용
 async def cmd_robux(ctx: commands.Context):
     try:
         await ctx.message.delete()
     except (discord.Forbidden, discord.NotFound, discord.HTTPException):
         pass
+    
+    # 기존에 채널에 있던 로벅스 패널 찾아서 청소 (중복 방지)
+    def is_robux_panel(m: discord.Message):
+        return (
+            m.author.id == bot.user.id 
+            and m.embeds 
+            and "로블록스 로벅스 거래 계산기" in (m.embeds[0].title or "")
+        )
+    await _safe_purge(ctx.channel, limit=10, check=is_robux_panel)
     
     embed = build_robux_embed()
     await ctx.send(embed=embed, view=TradeCalcView())
