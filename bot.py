@@ -359,10 +359,9 @@ class CalculatorView(discord.ui.View):
         self.expression = ""
         self.result = ""
 
-        # 1행: 괄호, 나머지, 클리어, 백스페이스
+        # 1행: 괄호, 클리어, 백스페이스 (4개로 정렬)
         self.add_item(CalcButton("(", discord.ButtonStyle.secondary, 0))
         self.add_item(CalcButton(")", discord.ButtonStyle.secondary, 0))
-        self.add_item(CalcButton("%", discord.ButtonStyle.secondary, 0))
         self.add_item(CalcButton("⌫", discord.ButtonStyle.primary, 0, "DEL"))
         self.add_item(CalcButton("C", discord.ButtonStyle.danger, 0, "C"))
 
@@ -387,11 +386,11 @@ class CalculatorView(discord.ui.View):
         self.add_item(CalcButton("-", discord.ButtonStyle.primary, 3))
         self.add_item(CalcButton(".", discord.ButtonStyle.secondary, 3))
 
-        # 5행: 0, 00, 000, =(결과), =(결과)
+        # 5행: 0, 00, 000, %, =(결과)
         self.add_item(CalcButton("0", discord.ButtonStyle.secondary, 4))
         self.add_item(CalcButton("00", discord.ButtonStyle.secondary, 4))
         self.add_item(CalcButton("000", discord.ButtonStyle.secondary, 4))
-        self.add_item(CalcButton("=", discord.ButtonStyle.success, 4))
+        self.add_item(CalcButton("%", discord.ButtonStyle.secondary, 4, "/100"))
         self.add_item(CalcButton("=", discord.ButtonStyle.success, 4))
 
     def update_expression(self, value):
@@ -424,7 +423,6 @@ class CalculatorView(discord.ui.View):
     def get_embed(self) -> discord.Embed:
         expr = self.expression if self.expression else "0"
         
-        # 디스코드 마크다운 적용
         desc = f"```\n{expr}\n```"
         if self.result:
             desc += f"\n✨ **결과:** `{self.result}`"
@@ -737,7 +735,6 @@ class TradeCalcView(discord.ui.View):
 
     @discord.ui.button(label="일반 계산기", style=discord.ButtonStyle.primary, emoji="🧮", custom_id="calc_normal", row=1)
     async def normal_calc(self, i: discord.Interaction, b: discord.ui.Button):
-        # 임시 메시지(ephemeral)로 내 화면에만 계산기 띄우기
         view = CalculatorView()
         await i.response.send_message(embed=view.get_embed(), view=view, ephemeral=True)
 
