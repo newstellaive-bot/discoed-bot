@@ -7,7 +7,6 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-# 💡 최신 구글 AI 라이브러리 및 타입 임포트
 from google import genai
 from google.genai import types
 
@@ -32,11 +31,12 @@ CURRENT_RATE = {
     "robux": 1250
 }
 
-# ==================== AI 설정 (최신 SDK 적용) ====================
+# ==================== AI 설정 (최신 모델 적용) ====================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     ai_client = genai.Client(api_key=GEMINI_API_KEY)
-    AI_MODEL_NAME = 'gemini-1.5-flash'
+    # 💡 1.5-flash는 퇴역했으므로, 현재 안정적으로 지원되는 최신 모델(2.5-flash)로 교체
+    AI_MODEL_NAME = 'gemini-2.5-flash'
     AI_SYSTEM_INSTRUCTION = "당신의 이름은 '주리'입니다. 디스코드 서버에서 유저들과 대화하는 친절하고 귀여운 AI 비서입니다. 항상 한국어로 자연스럽고 다정하게 대답해 주세요. 너무 길지 않게 핵심만 말해주세요."
 else:
     ai_client = None
@@ -565,7 +565,7 @@ async def on_command_error(ctx: commands.Context, error: Exception):
         msg = await ctx.send(f"❌ 사용법이 잘못되었습니다. `!{cmd}` 형식을 확인해주세요.")
         return await _safe_delete(msg)
 
-# 💡 [수정] on_message 이벤트 내 AI 호출부 (최신 SDK 비동기 처리)
+# 💡 [수정] 최신 모델 호출부
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
@@ -586,7 +586,6 @@ async def on_message(message: discord.Message):
 
         async with message.channel.typing():
             try:
-                # 최신 SDK 비동기 호출
                 response = await ai_client.aio.models.generate_content(
                     model=AI_MODEL_NAME,
                     contents=question,
