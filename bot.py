@@ -1,6 +1,5 @@
 import os
 import ast
-import asyncio
 import operator as op
 from datetime import datetime
 
@@ -8,7 +7,9 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-import google.generativeai as genai
+# 💡 최신 구글 AI 라이브러리 및 타입 임포트
+from google import genai
+from google.genai import types
 
 # ==================== 상수 ====================
 TIER_CHANNEL_KEYWORD = "korean-tier"
@@ -31,16 +32,14 @@ CURRENT_RATE = {
     "robux": 1250
 }
 
-# ==================== AI 설정 ====================
+# ==================== AI 설정 (최신 SDK 적용) ====================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    ai_model = genai.GenerativeModel(
-        model_name='gemini-1.5-flash',
-        system_instruction="당신의 이름은 '주리'입니다. 디스코드 서버에서 유저들과 대화하는 친절하고 귀여운 AI 비서입니다. 항상 한국어로 자연스럽고 다정하게 대답해 주세요. 너무 길지 않게 핵심만 말해주세요."
-    )
+    ai_client = genai.Client(api_key=GEMINI_API_KEY)
+    AI_MODEL_NAME = 'gemini-1.5-flash'
+    AI_SYSTEM_INSTRUCTION = "당신의 이름은 '주리'입니다. 디스코드 서버에서 유저들과 대화하는 친절하고 귀여운 AI 비서입니다. 항상 한국어로 자연스럽고 다정하게 대답해 주세요. 너무 길지 않게 핵심만 말해주세요."
 else:
-    ai_model = None
+    ai_client = None
     print("🚨 경고: GEMINI_API_KEY 환경 변수가 없어 AI 기능이 비활성화됩니다.")
 
 # ==================== 안전한 수학 계산기 파서 ====================
@@ -566,7 +565,7 @@ async def on_command_error(ctx: commands.Context, error: Exception):
         msg = await ctx.send(f"❌ 사용법이 잘못되었습니다. `!{cmd}` 형식을 확인해주세요.")
         return await _safe_delete(msg)
 
-# 💡 [수정됨] AI 대답 및 에러 핸들링 강화
+# 💡 [수정] on_message 이벤트 내 AI 호출부 (최신 SDK 비동기 처리)
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
@@ -575,7 +574,7 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
     if "주리" in message.content:
-        if not ai_model:
+        if not ai_client:
             await message.reply("❌ AI 기능이 비활성화되어 있습니다. (GEMINI_API_KEY 누락)")
             return
             
@@ -587,9 +586,15 @@ async def on_message(message: discord.Message):
 
         async with message.channel.typing():
             try:
-                response = await asyncio.to_thread(ai_model.generate_content, question)
+                # 최신 SDK 비동기 호출
+                response = await ai_client.aio.models.generate_content(
+                    model=AI_MODEL_NAME,
+                    contents=question,
+                    config=types.GenerateContentConfig(
+                        system_instruction=AI_SYSTEM_INSTRUCTION,
+                    ),
+                )
                 
-                # 안전 필터 등으로 인해 응답이 비어있을 경우 방어
                 if not response.text:
                     await message.reply("⚠️ 대답을 생성할 수 없는 질문입니다. (안전 필터 작동)")
                     return
@@ -602,8 +607,7 @@ async def on_message(message: discord.Message):
             except Exception as e:
                 error_str = str(e)
                 print(f"[AI Error] {error_str}")
-                # 🚨 에러 원인을 디스코드 채팅창에 그대로 출력해서 확인할 수 있게 함
-                await message.reply(f"❌ **AI 오류 발생**\n-# 상세 원인: `{error_str[:500]}`\n-# Railway `Variables`에 `GEMINI_API_KEY`가 정확히 입력되었는지 확인해주세요.")
+                await message.reply(f"❌ **AI 오류 발생**\n-# 상세 원인: `{error_str[:500]}`\n-# `GEMINI_API_KEY` 상태를 확인해주세요.")
 
 # ==================== 기존 명령어들 ====================
 @bot.command(name="인증")
