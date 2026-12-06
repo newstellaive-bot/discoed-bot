@@ -18,10 +18,15 @@ intents.members = True
 
 # ==================== 런타임 상태 ====================
 user_bank: dict = {}            # {user_id: balance}
-korean_tiers: dict = {}         # {rank(int): roblox_id(str)}  항상 1..N 연속
+korean_tiers: dict = {}         # {rank(int): roblox_id(str)}
 tier_message_ids: dict = {}     # {channel_id: message_id}
-_bot_session = None             # 공유 aiohttp 세션
+_bot_session = None             
 
+# 💡 [추가] 실시간 환율 정보 (기본값: 10,000원 = 1,250 R$)
+CURRENT_RATE = {
+    "krw": 10000,
+    "robux": 1250
+}
 
 def _get_session() -> aiohttp.ClientSession:
     global _bot_session
@@ -53,7 +58,6 @@ async def _safe_purge(channel: discord.TextChannel, limit: int = 10, check=None)
 
 
 def _rebuild_tiers_contiguous():
-    """항상 1..N 연속 순위 유지"""
     ordered = [korean_tiers[r] for r in sorted(korean_tiers.keys())]
     korean_tiers.clear()
     for idx, name in enumerate(ordered, start=1):
@@ -148,6 +152,21 @@ async def _refresh_tier_embed(guild, fallback_channel) -> None:
     except (discord.Forbidden, discord.HTTPException):
         pass
 
+
+# 💡 [추가] 로벅스 계산기 패널 임베드 빌더
+def build_robux_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="💰 로블록스 로벅스 거래 계산기",
+        description="아래 버튼을 눌러 원하는 계산을 편리하게 진행하세요!\n환율은 관리자에 의해 실시간으로 변경될 수 있습니다.",
+        color=0xF1C40F # 황금색 (로벅스 느낌)
+    )
+    embed.add_field(
+        name="📌 현재 적용 환율", 
+        value=f"**{CURRENT_RATE['krw']:,}원** = **{CURRENT_RATE['robux']:,} R$**", 
+        inline=False
+    )
+    embed.set_footer(text="💡 30% 수수료 계산기로 실수령액을 확인해보세요.")
+    return embed
 
 # ==================== Roblox / Rolimons API ====================
 async def get_item_thumbnail(item_id: int):
@@ -294,7 +313,7 @@ async def get_roblox_user_info(username: str):
     }
 
 
-# ==================== 모달 및 승인 뷰 ====================
+# ==================== 모달 (로벅스 시스템 개편) ====================
 class ItemModal(discord.ui.Modal, title="🔍 한정판 아이템 시세 조회"):
     item_id_input = discord.ui.TextInput(label="아이템 ID", placeholder="예: 10159600649", required=True)
 
@@ -314,7 +333,8 @@ class ItemModal(discord.ui.Modal, title="🔍 한정판 아이템 시세 조회"
             await interaction.followup.send(embed=embed)
 
 
-class KRWCalcModal(discord.ui.Modal, title="💵 원화 기준 환산"):
+# 💡 [신규] 원화 -> 로벅스 계산
+class KRWToRobuxModal(discord.ui.Modal, title="💵 원화 ➡️ 로벅스 계산"):
     krw_input = discord.ui.TextInput(label="원화 금액 (KRW)", placeholder="예: 10000", required=True)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -324,12 +344,19 @@ class KRWCalcModal(discord.ui.Modal, title="💵 원화 기준 환산"):
             return await interaction.response.send_message("❌ 숫자를 입력해주세요.", ephemeral=True)
         if krw <= 0:
             return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
-        robux = int(krw / 10000 * 1250)
-        embed = discord.Embed(title="💱 환산 결과", description=f"💵 **{krw:,}원**\n➡️ **{robux:,} R$**", color=0x57F287)
+        
+        robux = int((krw / CURRENT_RATE["krw"]) * CURRENT_RATE["robux"])
+        
+        embed = discord.Embed(title="💱 환산 결과", color=0x57F287)
+        embed.add_field(name="💵 입력 금액", value=f"`{krw:,} 원`", inline=False)
+        embed.add_field(name="➡️ 환산된 로벅스", value=f"**`{robux:,} R$`**", inline=False)
+        embed.set_footer(text=f"적용 환율: {CURRENT_RATE['krw']:,}원 = {CURRENT_RATE['robux']:,} R$")
+        
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-class RobuxReverseModal(discord.ui.Modal, title="💰 로벅스 기준 역환산"):
+# 💡 [신규] 로벅스 -> 원화 계산
+class RobuxToKRWModal(discord.ui.Modal, title="💰 로벅스 ➡️ 현금 계산"):
     robux_input = discord.ui.TextInput(label="로벅스 금액 (R$)", placeholder="예: 1250", required=True)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -339,11 +366,18 @@ class RobuxReverseModal(discord.ui.Modal, title="💰 로벅스 기준 역환산
             return await interaction.response.send_message("❌ 숫자를 입력해주세요.", ephemeral=True)
         if robux <= 0:
             return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
-        krw = int(robux / 1250 * 10000)
-        embed = discord.Embed(title="💱 역환산 결과", description=f"💰 **{robux:,} R$**\n➡️ 약 **{krw:,}원**", color=0x57F287)
+        
+        krw = int((robux / CURRENT_RATE["robux"]) * CURRENT_RATE["krw"])
+        
+        embed = discord.Embed(title="💱 역환산 결과", color=0x57F287)
+        embed.add_field(name="💰 입력 로벅스", value=f"`{robux:,} R$`", inline=False)
+        embed.add_field(name="➡️ 환산된 현금", value=f"**`{krw:,} 원`**", inline=False)
+        embed.set_footer(text=f"적용 환율: {CURRENT_RATE['krw']:,}원 = {CURRENT_RATE['robux']:,} R$")
+        
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+# 30% 수수료 계산
 class FeeCalcModal(discord.ui.Modal, title="🏷️ 30% 수수료 계산기"):
     robux_input = discord.ui.TextInput(label="총 로벅스", placeholder="예: 1000", required=True)
 
@@ -355,11 +389,46 @@ class FeeCalcModal(discord.ui.Modal, title="🏷️ 30% 수수료 계산기"):
         if amount <= 0:
             return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
         received = int(amount * 0.7)
+        
         embed = discord.Embed(title="📊 수수료 정산 내역", color=0xFEE75C)
         embed.add_field(name="📦 입력 금액", value=f"`{amount:,} R$`", inline=False)
         embed.add_field(name="💸 수수료 (30%)", value=f"`{amount - received:,} R$`", inline=False)
-        embed.add_field(name="✨ 실수령액 (70%)", value=f"`{received:,} R$`", inline=False)
+        embed.add_field(name="✨ 실수령액 (70%)", value=f"**`{received:,} R$`**", inline=False)
+        
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+# 💡 [신규] 환율 설정 (관리자 전용)
+class ExchangeRateModal(discord.ui.Modal, title="⚙️ 환율 설정 (관리자 전용)"):
+    krw_input = discord.ui.TextInput(label="기준 원화 (KRW)", placeholder="예: 10000", default="10000", required=True)
+    robux_input = discord.ui.TextInput(label="해당 원화당 로벅스 (R$)", placeholder="예: 1250", default="1250", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        # 권한 체크: 서버 관리자(Administrator)만 가능
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("❌ 이 기능은 서버 관리자만 사용할 수 있습니다.", ephemeral=True)
+
+        try:
+            krw = int(self.krw_input.value.strip())
+            robux = int(self.robux_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ 숫자만 입력해주세요.", ephemeral=True)
+            
+        if krw <= 0 or robux <= 0:
+            return await interaction.response.send_message("❌ 0보다 큰 숫자를 입력해주세요.", ephemeral=True)
+
+        # 전역 변수 업데이트
+        CURRENT_RATE["krw"] = krw
+        CURRENT_RATE["robux"] = robux
+
+        # 채널에 있는 패널도 즉시 업데이트 (interaction.message.edit 활용)
+        try:
+            new_embed = build_robux_embed()
+            await interaction.message.edit(embed=new_embed)
+        except Exception:
+            pass # 패널이 아닌 곳에서 열었을 경우 무시
+
+        await interaction.response.send_message(f"✅ 환율이 성공적으로 변경되었습니다: **{krw:,}원 = {robux:,} R$**", ephemeral=True)
 
 
 class BankActionModal(discord.ui.Modal):
@@ -493,10 +562,8 @@ class RobloxVerifyModal(discord.ui.Modal, title="🛡️ 로블록스 계정 연
         if not admin:
             return await interaction.followup.send("❌ 승인을 처리할 서버 관리자를 찾을 수 없습니다.", ephemeral=True)
 
-        # 인증 로그 채널 미리 찾기
         target_channel = await _find_channel(interaction.guild, PLAYER_CHANNEL_KEYWORD, interaction.channel)
 
-        # 관리자에게 보낼 임베드
         past_str = ", ".join(f"`{n}`" for n in info["past_names"]) if info["past_names"] else "없음"
         embed = discord.Embed(
             title="🛡️ 새로운 인증 승인 요청",
@@ -519,7 +586,6 @@ class RobloxVerifyModal(discord.ui.Modal, title="🛡️ 로블록스 계정 연
             target_channel_id=target_channel.id
         )
 
-        # 관리자에게 DM 전송
         try:
             await admin.send(embed=embed, view=view)
             await interaction.followup.send("✅ 관리자에게 승인 요청을 보냈습니다. 승인을 기다려주세요.", ephemeral=True)
@@ -579,35 +645,27 @@ class TradeCalcView(discord.ui.View):
     async def s(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(ItemModal())
 
-    @discord.ui.button(label="원화 계산", style=discord.ButtonStyle.success, emoji="🟢", custom_id="calc_krw", row=0)
+    @discord.ui.button(label="로벅스로 계산", style=discord.ButtonStyle.success, emoji="💵", custom_id="calc_krw", row=0)
     async def k(self, i: discord.Interaction, b: discord.ui.Button):
-        await i.response.send_modal(KRWCalcModal())
+        await i.response.send_modal(KRWToRobuxModal())
 
-    @discord.ui.button(label="로벅스 역계산", style=discord.ButtonStyle.secondary, emoji="💵", custom_id="calc_rev", row=0)
+    @discord.ui.button(label="현금으로 계산", style=discord.ButtonStyle.secondary, emoji="💰", custom_id="calc_rev", row=0)
     async def r(self, i: discord.Interaction, b: discord.ui.Button):
-        await i.response.send_modal(RobuxReverseModal())
+        await i.response.send_modal(RobuxToKRWModal())
 
-    @discord.ui.button(label="30% 수수료", style=discord.ButtonStyle.secondary, emoji="🏷️", custom_id="calc_fee", row=1)
+    @discord.ui.button(label="30% 수수료", style=discord.ButtonStyle.danger, emoji="🏷️", custom_id="calc_fee", row=1)
     async def f(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(FeeCalcModal())
 
-    @discord.ui.button(label="10% 공제 토글", style=discord.ButtonStyle.danger, emoji="✂️", custom_id="calc_toggle", row=1)
-    async def t(self, i: discord.Interaction, b: discord.ui.Button):
-        await i.response.send_message("🔄 출금 시 10% 공제 상태가 변경되었습니다.", ephemeral=True)
-
-    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.secondary, emoji="⚙️", custom_id="calc_rate", row=2)
+    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.primary, emoji="⚙️", custom_id="calc_rate", row=1)
     async def sr(self, i: discord.Interaction, b: discord.ui.Button):
-        await i.response.send_message("⚙️ 환율 설정 시스템 (준비 중)", ephemeral=True)
+        await i.response.send_modal(ExchangeRateModal())
 
-    @discord.ui.button(label="가감액 설정", style=discord.ButtonStyle.secondary, emoji="⚖️", custom_id="calc_offset", row=2)
-    async def so(self, i: discord.Interaction, b: discord.ui.Button):
-        await i.response.send_message("⚖️ 가감액 설정 시스템 (준비 중)", ephemeral=True)
-
-    @discord.ui.button(label="통장 입금", style=discord.ButtonStyle.success, emoji="📥", custom_id="calc_dep", row=3)
+    @discord.ui.button(label="통장 입금", style=discord.ButtonStyle.success, emoji="📥", custom_id="calc_dep", row=2)
     async def dep(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(BankActionModal("deposit"))
 
-    @discord.ui.button(label="통장 출금", style=discord.ButtonStyle.danger, emoji="📤", custom_id="calc_wit", row=3)
+    @discord.ui.button(label="통장 출금", style=discord.ButtonStyle.danger, emoji="📤", custom_id="calc_wit", row=2)
     async def wit(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(BankActionModal("withdraw"))
 
@@ -789,17 +847,9 @@ async def cmd_robux(ctx: commands.Context):
         await ctx.message.delete()
     except (discord.Forbidden, discord.NotFound, discord.HTTPException):
         pass
-    embed = discord.Embed(
-        title="💰 로블록스 로벅스 거래 계산기",
-        description=(
-            "버튼을 클릭하여 원하는 계산을 편리하게 진행하세요!\n\n"
-            "📌 **현재 적용 환율:** 10,000원당 `1,250 R$`\n"
-            "➕ **추가/차감 가감액:** `+0 R$`\n"
-            "🏦 **통장 잔액:** 입/출금 버튼 사용 시 확인됩니다.\n"
-            "✂️ **출금 시 10% 공제:** 🔴 `꺼짐`"
-        ),
-        color=0xFEE75C,
-    )
+    
+    # 💡 수정된 예쁜 패널 임베드 호출
+    embed = build_robux_embed()
     await ctx.send(embed=embed, view=TradeCalcView())
 
 
