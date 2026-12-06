@@ -135,7 +135,6 @@ async def _refresh_tier_embed(guild, fallback_channel) -> None:
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             tier_message_ids.pop(target.id, None)
 
-    # 재시작 등으로 캐시 없음 → 기존 티어 임베드 정리(제목 기반)
     def _is_tier_msg(m: discord.Message) -> bool:
         if m.author.id != bot.user.id or not m.embeds:
             return False
@@ -295,7 +294,7 @@ async def get_roblox_user_info(username: str):
     }
 
 
-# ==================== 모달 ====================
+# ==================== 모달 및 승인 뷰 ====================
 class ItemModal(discord.ui.Modal, title="🔍 한정판 아이템 시세 조회"):
     item_id_input = discord.ui.TextInput(label="아이템 ID", placeholder="예: 10159600649", required=True)
 
@@ -401,6 +400,75 @@ class BankActionModal(discord.ui.Modal):
                 )
 
 
+# --- 관리자 승인용 버튼 뷰 ---
+class ApprovalView(discord.ui.View):
+    def __init__(self, target_user_id: int, guild_id: int, roblox_info: dict, target_channel_id: int):
+        super().__init__(timeout=None)
+        self.target_user_id = target_user_id
+        self.guild_id = guild_id
+        self.roblox_info = roblox_info
+        self.target_channel_id = target_channel_id
+
+    @discord.ui.button(label="승인", style=discord.ButtonStyle.success, emoji="✅")
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = bot.get_guild(self.guild_id)
+        if not guild:
+            return await interaction.response.send_message("❌ 서버를 찾을 수 없습니다.", ephemeral=True)
+        
+        member = guild.get_member(self.target_user_id)
+        if not member:
+            return await interaction.response.send_message("❌ 해당 유저가 서버에 없습니다.", ephemeral=True)
+            
+        role = discord.utils.get(guild.roles, name=VERIFIED_ROLE_NAME)
+        if not role:
+            return await interaction.response.send_message(f"❌ 서버에 '{VERIFIED_ROLE_NAME}' 역할이 없습니다.", ephemeral=True)
+
+        try:
+            await member.add_roles(role, reason=f"{interaction.user} 에 의해 인증 승인됨")
+        except discord.Forbidden:
+            return await interaction.response.send_message("❌ 봇의 권한이 부족하여 역할을 부여할 수 없습니다.", ephemeral=True)
+
+        # 인증 로그 전송
+        past_str = ", ".join(f"`{n}`" for n in self.roblox_info["past_names"]) if self.roblox_info["past_names"] else "없음"
+        embed = discord.Embed(title="✨ 새로운 플레이어 인증 완료!", color=0x57F287)
+        embed.add_field(name="👤 디스코드 유저", value=f"{member.mention} (`{member}`)", inline=False)
+        embed.add_field(name="🎮 로블록스 아이디", value=f"`{self.roblox_info['name']}`", inline=False)
+        embed.add_field(name="📛 표시 이름", value=f"`{self.roblox_info['display_name']}`", inline=False)
+        embed.add_field(name="🆔 로블록스 숫자 ID", value=f"`{self.roblox_info['user_id']}`", inline=False)
+        embed.add_field(name="📅 계정 생성일", value=f"`{self.roblox_info['created_at']}`", inline=False)
+        embed.add_field(name="📜 과거 사용 아이디", value=past_str, inline=False)
+        if self.roblox_info["thumb_url"]:
+            embed.set_thumbnail(url=self.roblox_info["thumb_url"])
+
+        channel = guild.get_channel(self.target_channel_id)
+        if channel:
+            try:
+                await channel.send(content=f"{member.mention} 님의 연동 정보입니다.", embed=embed)
+            except discord.Forbidden:
+                pass
+
+        # 관리자 DM 메시지 수정 (승인 완료)
+        await interaction.response.edit_message(content=f"✅ {member.mention} 님의 인증을 승인했습니다.", embed=None, view=None)
+        
+        # 요청자에게 알림 DM
+        try:
+            await member.send("✅ 관리자에 의해 인증이 승인되었습니다! 이제 서버를 이용하실 수 있습니다.")
+        except discord.Forbidden:
+            pass
+
+    @discord.ui.button(label="거절", style=discord.ButtonStyle.danger, emoji="❌")
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="❌ 인증 요청을 거절했습니다.", embed=None, view=None)
+        guild = bot.get_guild(self.guild_id)
+        if guild:
+            member = guild.get_member(self.target_user_id)
+            if member:
+                try:
+                    await member.send("❌ 관리자에 의해 인증 요청이 거절되었습니다.")
+                except discord.Forbidden:
+                    pass
+
+
 class RobloxVerifyModal(discord.ui.Modal, title="🛡️ 로블록스 계정 연동"):
     roblox_name = discord.ui.TextInput(label="로블록스 아이디", placeholder="정확한 아이디 입력", required=True)
 
@@ -412,49 +480,51 @@ class RobloxVerifyModal(discord.ui.Modal, title="🛡️ 로블록스 계정 연
         if not nickname:
             return await interaction.response.send_message("❌ 아이디를 입력해주세요.", ephemeral=True)
 
-        role = discord.utils.get(interaction.guild.roles, name=VERIFIED_ROLE_NAME)
-        if not role:
-            return await interaction.response.send_message(
-                f"❌ 서버에 '{VERIFIED_ROLE_NAME}' 역할이 없습니다.", ephemeral=True
-            )
-
         await interaction.response.defer(thinking=True, ephemeral=True)
         info = await get_roblox_user_info(nickname)
         if not info:
-            return await interaction.followup.send(
-                "❌ 존재하지 않는 로블록스 아이디이거나 API 오류입니다.", ephemeral=True
-            )
+            return await interaction.followup.send("❌ 존재하지 않는 로블록스 아이디이거나 API 오류입니다.", ephemeral=True)
 
-        # 역할 부여
+        # 관리자(서버 소유자 또는 Admin 권한자) 찾기
+        admin = interaction.guild.owner
+        if not admin:
+            admin = next((m for m in interaction.guild.members if m.guild_permissions.administrator and not m.bot), None)
+
+        if not admin:
+            return await interaction.followup.send("❌ 승인을 처리할 서버 관리자를 찾을 수 없습니다.", ephemeral=True)
+
+        # 인증 로그 채널 미리 찾기
+        target_channel = await _find_channel(interaction.guild, PLAYER_CHANNEL_KEYWORD, interaction.channel)
+
+        # 관리자에게 보낼 임베드
+        past_str = ", ".join(f"`{n}`" for n in info["past_names"]) if info["past_names"] else "없음"
+        embed = discord.Embed(
+            title="🛡️ 새로운 인증 승인 요청",
+            description="아래 유저가 로블록스 인증을 요청했습니다.\n**승인**하시겠습니까?",
+            color=0xFEE75C
+        )
+        embed.add_field(name="👤 디스코드 유저", value=f"{interaction.user.mention} (`{interaction.user}`)", inline=False)
+        embed.add_field(name="🎮 로블록스 아이디", value=f"`{info['name']}`", inline=False)
+        embed.add_field(name="📛 표시 이름", value=f"`{info['display_name']}`", inline=False)
+        embed.add_field(name="🆔 로블록스 숫자 ID", value=f"`{info['user_id']}`", inline=False)
+        embed.add_field(name="📅 계정 생성일", value=f"`{info['created_at']}`", inline=False)
+        embed.add_field(name="📜 과거 사용 아이디", value=past_str, inline=False)
+        if info["thumb_url"]:
+            embed.set_thumbnail(url=info["thumb_url"])
+
+        view = ApprovalView(
+            target_user_id=interaction.user.id,
+            guild_id=interaction.guild.id,
+            roblox_info=info,
+            target_channel_id=target_channel.id
+        )
+
+        # 관리자에게 DM 전송
         try:
-            if isinstance(interaction.user, discord.Member):
-                await interaction.user.add_roles(role, reason="로블록스 계정 인증")
-        except (discord.Forbidden, discord.HTTPException) as e:
-            return await interaction.followup.send(f"❌ 역할 부여 실패: `{e}`", ephemeral=True)
-
-        await interaction.followup.send("✅ 연동 완료! 역할이 부여되었습니다.", ephemeral=True)
-
-        # 인증 로그
-        try:
-            past_str = ", ".join(f"`{n}`" for n in info["past_names"]) if info["past_names"] else "없음"
-            embed = discord.Embed(title="✨ 새로운 플레이어 인증 완료!", color=0x57F287)
-            embed.add_field(name="👤 디스코드 유저", value=f"{interaction.user.mention} (`{interaction.user}`)", inline=False)
-            embed.add_field(name="🎮 로블록스 아이디", value=f"`{info['name']}`", inline=False)
-            embed.add_field(name="📛 표시 이름", value=f"`{info['display_name']}`", inline=False)
-            embed.add_field(name="🆔 로블록스 숫자 ID", value=f"`{info['user_id']}`", inline=False)
-            embed.add_field(name="📅 계정 생성일", value=f"`{info['created_at']}`", inline=False)
-            embed.add_field(name="📜 과거 사용 아이디", value=past_str, inline=False)
-            if info["thumb_url"]:
-                embed.set_thumbnail(url=info["thumb_url"])
-
-            target_channel = await _find_channel(
-                interaction.guild, PLAYER_CHANNEL_KEYWORD, interaction.channel
-            )
-            await target_channel.send(
-                content=f"{interaction.user.mention} 님의 연동 정보입니다.", embed=embed
-            )
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+            await admin.send(embed=embed, view=view)
+            await interaction.followup.send("✅ 관리자에게 승인 요청을 보냈습니다. 승인을 기다려주세요.", ephemeral=True)
+        except discord.Forbidden:
+            await interaction.followup.send("❌ 관리자에게 DM을 보낼 수 없습니다. (관리자가 DM을 차단했을 수 있습니다.)", ephemeral=True)
 
 
 class ReportModal(discord.ui.Modal, title="🚨 유저 블랙리스트 신고"):
@@ -478,9 +548,7 @@ class ReportModal(discord.ui.Modal, title="🚨 유저 블랙리스트 신고"):
         await interaction.response.defer(thinking=True, ephemeral=True)
         info = await get_roblox_user_info(nickname)
         if not info:
-            return await interaction.followup.send(
-                "❌ 존재하지 않는 로블록스 아이디이거나 API 오류입니다.", ephemeral=True
-            )
+            return await interaction.followup.send("❌ 존재하지 않는 로블록스 아이디이거나 API 오류입니다.", ephemeral=True)
 
         try:
             past_str = ", ".join(f"`{n}`" for n in info["past_names"]) if info["past_names"] else "없음"
@@ -495,9 +563,7 @@ class ReportModal(discord.ui.Modal, title="🚨 유저 블랙리스트 신고"):
             if info["thumb_url"]:
                 embed.set_thumbnail(url=info["thumb_url"])
 
-            target_channel = await _find_channel(
-                interaction.guild, BLACKLIST_CHANNEL_KEYWORD, interaction.channel
-            )
+            target_channel = await _find_channel(interaction.guild, BLACKLIST_CHANNEL_KEYWORD, interaction.channel)
             await target_channel.send(embed=embed)
             await interaction.followup.send("✅ 성공적으로 블랙리스트에 신고(등록)되었습니다!", ephemeral=True)
         except (discord.Forbidden, discord.HTTPException) as e:
@@ -509,48 +575,39 @@ class TradeCalcView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="시세 검색", style=discord.ButtonStyle.primary, emoji="🔍",
-                       custom_id="calc_search", row=0)
+    @discord.ui.button(label="시세 검색", style=discord.ButtonStyle.primary, emoji="🔍", custom_id="calc_search", row=0)
     async def s(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(ItemModal())
 
-    @discord.ui.button(label="원화 계산", style=discord.ButtonStyle.success, emoji="🟢",
-                       custom_id="calc_krw", row=0)
+    @discord.ui.button(label="원화 계산", style=discord.ButtonStyle.success, emoji="🟢", custom_id="calc_krw", row=0)
     async def k(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(KRWCalcModal())
 
-    @discord.ui.button(label="로벅스 역계산", style=discord.ButtonStyle.secondary, emoji="💵",
-                       custom_id="calc_rev", row=0)
+    @discord.ui.button(label="로벅스 역계산", style=discord.ButtonStyle.secondary, emoji="💵", custom_id="calc_rev", row=0)
     async def r(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(RobuxReverseModal())
 
-    @discord.ui.button(label="30% 수수료", style=discord.ButtonStyle.secondary, emoji="🏷️",
-                       custom_id="calc_fee", row=1)
+    @discord.ui.button(label="30% 수수료", style=discord.ButtonStyle.secondary, emoji="🏷️", custom_id="calc_fee", row=1)
     async def f(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(FeeCalcModal())
 
-    @discord.ui.button(label="10% 공제 토글", style=discord.ButtonStyle.danger, emoji="✂️",
-                       custom_id="calc_toggle", row=1)
+    @discord.ui.button(label="10% 공제 토글", style=discord.ButtonStyle.danger, emoji="✂️", custom_id="calc_toggle", row=1)
     async def t(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_message("🔄 출금 시 10% 공제 상태가 변경되었습니다.", ephemeral=True)
 
-    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.secondary, emoji="⚙️",
-                       custom_id="calc_rate", row=2)
+    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.secondary, emoji="⚙️", custom_id="calc_rate", row=2)
     async def sr(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_message("⚙️ 환율 설정 시스템 (준비 중)", ephemeral=True)
 
-    @discord.ui.button(label="가감액 설정", style=discord.ButtonStyle.secondary, emoji="⚖️",
-                       custom_id="calc_offset", row=2)
+    @discord.ui.button(label="가감액 설정", style=discord.ButtonStyle.secondary, emoji="⚖️", custom_id="calc_offset", row=2)
     async def so(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_message("⚖️ 가감액 설정 시스템 (준비 중)", ephemeral=True)
 
-    @discord.ui.button(label="통장 입금", style=discord.ButtonStyle.success, emoji="📥",
-                       custom_id="calc_dep", row=3)
+    @discord.ui.button(label="통장 입금", style=discord.ButtonStyle.success, emoji="📥", custom_id="calc_dep", row=3)
     async def dep(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(BankActionModal("deposit"))
 
-    @discord.ui.button(label="통장 출금", style=discord.ButtonStyle.danger, emoji="📤",
-                       custom_id="calc_wit", row=3)
+    @discord.ui.button(label="통장 출금", style=discord.ButtonStyle.danger, emoji="📤", custom_id="calc_wit", row=3)
     async def wit(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(BankActionModal("withdraw"))
 
@@ -559,8 +616,7 @@ class VerifyView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="로블록스 계정 연동하기", style=discord.ButtonStyle.success,
-                       emoji="🔗", custom_id="verify_btn")
+    @discord.ui.button(label="로블록스 계정 연동하기", style=discord.ButtonStyle.success, emoji="🔗", custom_id="verify_btn")
     async def v(self, i: discord.Interaction, b: discord.ui.Button):
         await i.response.send_modal(RobloxVerifyModal())
 
@@ -569,8 +625,7 @@ class ReportView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="유저 신고하기", style=discord.ButtonStyle.danger,
-                       emoji="🚨", custom_id="report_btn")
+    @discord.ui.button(label="유저 신고하기", style=discord.ButtonStyle.danger, emoji="🚨", custom_id="report_btn")
     async def report_btn_callback(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ReportModal())
 
@@ -632,7 +687,7 @@ async def cmd_verify(ctx: commands.Context):
         pass
     embed = discord.Embed(
         title="🛡️ 로블록스 디스코드 연동 인증",
-        description="아래 버튼을 눌러 본인의 아이디를 입력하고 인증하세요!",
+        description="아래 버튼을 눌러 본인의 아이디를 입력하고 인증하세요!\n(관리자 승인 후 역할이 부여됩니다.)",
         color=0x57F287,
     )
     await ctx.send(embed=embed, view=VerifyView())
@@ -659,7 +714,6 @@ async def cmd_report_panel(ctx: commands.Context):
 @bot.command(name="티어등록")
 @commands.has_permissions(manage_messages=True)
 async def cmd_tier_add(ctx: commands.Context, rank: int = None, roblox_name: str = None):
-    """사용법: !티어등록 [순위] [로블록스아이디]"""
     try:
         await ctx.message.delete()
     except (discord.Forbidden, discord.NotFound, discord.HTTPException):
@@ -693,7 +747,6 @@ async def cmd_tier_add(ctx: commands.Context, rank: int = None, roblox_name: str
 @bot.command(name="티어삭제")
 @commands.has_permissions(manage_messages=True)
 async def cmd_tier_remove(ctx: commands.Context, rank: int = None):
-    """사용법: !티어삭제 [순위]"""
     try:
         await ctx.message.delete()
     except (discord.Forbidden, discord.NotFound, discord.HTTPException):
@@ -718,7 +771,6 @@ async def cmd_tier_remove(ctx: commands.Context, rank: int = None):
 @bot.command(name="티어초기화")
 @commands.has_permissions(manage_messages=True)
 async def cmd_tier_clear(ctx: commands.Context):
-    """사용법: !티어초기화"""
     try:
         await ctx.message.delete()
     except (discord.Forbidden, discord.NotFound, discord.HTTPException):
