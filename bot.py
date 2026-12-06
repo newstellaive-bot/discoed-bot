@@ -1,0 +1,836 @@
+import os
+from datetime import datetime
+
+import aiohttp
+import discord
+from discord.ext import commands
+
+# ==================== 상수 ====================
+TIER_CHANNEL_KEYWORD = "korean-tier"
+BLACKLIST_CHANNEL_KEYWORD = "black-list"
+PLAYER_CHANNEL_KEYWORD = "한국인-플레이어"
+VERIFIED_ROLE_NAME = "Verified"
+
+# ==================== 인텐트 / 봇 ====================
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+# ==================== 런타임 상태 ====================
+user_bank: dict = {}            # {user_id: balance}
+korean_tiers: dict = {}         # {rank(int): roblox_id(str)}  항상 1..N 연속
+tier_message_ids: dict = {}     # {channel_id: message_id}
+_bot_session = None             # 공유 aiohttp 세션
+
+
+def _get_session() -> aiohttp.ClientSession:
+    global _bot_session
+    if _bot_session is None or _bot_session.closed:
+        _bot_session = aiohttp.ClientSession()
+    return _bot_session
+
+
+async def _close_session():
+    global _bot_session
+    if _bot_session and not _bot_session.closed:
+        await _bot_session.close()
+        _bot_session = None
+
+
+# ==================== 유틸 ====================
+async def _safe_delete(msg: discord.Message, delay: float = 4.0):
+    try:
+        await msg.delete(delay=delay)
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+
+async def _safe_purge(channel: discord.TextChannel, limit: int = 10, check=None):
+    try:
+        return await channel.purge(limit=limit, check=check)
+    except (discord.Forbidden, discord.HTTPException, AttributeError):
+        return []
+
+
+def _rebuild_tiers_contiguous():
+    """항상 1..N 연속 순위 유지"""
+    ordered = [korean_tiers[r] for r in sorted(korean_tiers.keys())]
+    korean_tiers.clear()
+    for idx, name in enumerate(ordered, start=1):
+        korean_tiers[idx] = name
+
+
+def _add_tier(rank: int, name: str):
+    names = [korean_tiers[r] for r in sorted(korean_tiers.keys())]
+    if rank < 1 or rank > len(names) + 1:
+        return False
+    names.insert(rank - 1, name)
+    korean_tiers.clear()
+    for idx, n in enumerate(names, start=1):
+        korean_tiers[idx] = n
+    return True
+
+
+def _remove_tier(rank: int):
+    if rank not in korean_tiers:
+        return False
+    names = [korean_tiers[r] for r in sorted(korean_tiers.keys())]
+    names.pop(rank - 1)
+    korean_tiers.clear()
+    for idx, n in enumerate(names, start=1):
+        korean_tiers[idx] = n
+    return True
+
+
+def _has_duplicate(name: str) -> bool:
+    target = name.strip().lower()
+    return any(v.strip().lower() == target for v in korean_tiers.values())
+
+
+async def _find_channel(guild, keyword: str, fallback=None):
+    if guild is None:
+        return fallback
+    return discord.utils.find(lambda c: keyword in c.name, guild.text_channels) or fallback
+
+
+def build_tier_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="✨ 대한민국 데스볼 TOP PLAYERS ✨",
+        color=0xFEE75C,
+    )
+    if not korean_tiers:
+        embed.description = "현재 등록된 티어 유저가 없습니다."
+        return embed
+
+    number_emojis = {4: "4️⃣", 5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 8: "8️⃣", 9: "9️⃣", 10: "🔟"}
+    lines = []
+    for rank in sorted(korean_tiers.keys()):
+        name = korean_tiers[rank]
+        if rank == 1:
+            medal = "🥇"
+        elif rank == 2:
+            medal = "🥈"
+        elif rank == 3:
+            medal = "🥉"
+        else:
+            medal = number_emojis.get(rank, "🔹")
+        lines.append(f"{medal} **{rank}위.** `{name}`")
+    embed.description = "\n".join(lines)
+    return embed
+
+
+async def _refresh_tier_embed(guild, fallback_channel) -> None:
+    target = await _find_channel(guild, TIER_CHANNEL_KEYWORD, fallback_channel)
+    if target is None:
+        return
+
+    embed = build_tier_embed()
+    cached_id = tier_message_ids.get(target.id)
+
+    if cached_id:
+        try:
+            msg = await target.fetch_message(cached_id)
+            await msg.edit(embed=embed)
+            return
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            tier_message_ids.pop(target.id, None)
+
+    # 재시작 등으로 캐시 없음 → 기존 티어 임베드 정리(제목 기반)
+    def _is_tier_msg(m: discord.Message) -> bool:
+        if m.author.id != bot.user.id or not m.embeds:
+            return False
+        title = m.embeds[0].title or ""
+        return "TOP PLAYERS" in title
+
+    await _safe_purge(target, limit=50, check=_is_tier_msg)
+    try:
+        msg = await target.send(embed=embed)
+        tier_message_ids[target.id] = msg.id
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+# ==================== Roblox / Rolimons API ====================
+async def get_item_thumbnail(item_id: int):
+    session = _get_session()
+    url = (
+        f"https://thumbnails.roblox.com/v1/assets?assetIds={item_id}"
+        f"&returnPolicy=PlaceHolder&size=420x420&format=Png&isCircular=false"
+    )
+    try:
+        async with session.get(url) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                arr = data.get("data") or []
+                if arr:
+                    return arr[0].get("imageUrl")
+    except Exception:
+        pass
+    return None
+
+
+async def fetch_item_embed(item_id: int):
+    session = _get_session()
+    try:
+        async with session.get("https://www.rolimons.com/itemapi/itemdetails") as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+    except Exception:
+        return None
+
+    item_str = str(item_id)
+    items = data.get("items") or {}
+    if item_str not in items:
+        return None
+
+    item_info = items[item_str]
+    if not isinstance(item_info, (list, tuple)) or len(item_info) < 7:
+        return None
+
+    try:
+        item_name = item_info[0]
+        rap = item_info[2] if isinstance(item_info[2], int) else 0
+        value = item_info[3] if isinstance(item_info[3], int) else 0
+    except Exception:
+        return None
+
+    demand_dict = {-1: "알 수 없음", 0: "끔찍함", 1: "나쁨", 2: "보통", 3: "좋음", 4: "매우 높음"}
+    trend_dict = {-2: "하락세(급감)", -1: "하락세", 0: "유지", 1: "상승세", 2: "상승세(급등)"}
+    demand = demand_dict.get(item_info[5], "보통")
+    trend = trend_dict.get(item_info[6], "유지")
+
+    thumbnail_url = await get_item_thumbnail(item_id)
+
+    embed = discord.Embed(
+        title=f"🏷️ [{item_name}] 시세 정보",
+        description=f"`🆔` **아이템 ID:** `{item_id}`",
+        color=0x2B2D31,
+    )
+    embed.add_field(name="✨ RAP (평균 거래가)", value=f"`{rap:,} R$`", inline=True)
+    embed.add_field(name="💎 가치 (Value)", value=f"`{value:,} R$`", inline=True)
+    embed.add_field(name="🔥 수요 (Demand)", value=f"`{demand}`", inline=True)
+    embed.add_field(name="📈 트렌드", value=f"`{trend}`", inline=True)
+    if thumbnail_url:
+        embed.set_thumbnail(url=thumbnail_url)
+    return embed
+
+
+async def get_roblox_avatar(user_id: int, session: aiohttp.ClientSession = None):
+    if session is None:
+        session = _get_session()
+
+    apis = [
+        f"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={user_id}&size=420x420&format=Png&isCircular=false",
+        f"https://thumbnails.roblox.com/v1/users/avatar?userIds={user_id}&size=420x420&format=Png&isCircular=false",
+    ]
+    for api in apis:
+        try:
+            async with session.get(api) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    arr = data.get("data") or []
+                    if arr and arr[0].get("imageUrl"):
+                        return arr[0]["imageUrl"]
+        except Exception:
+            pass
+    return None
+
+
+async def get_roblox_user_info(username: str):
+    session = _get_session()
+
+    try:
+        async with session.post(
+            "https://users.roblox.com/v1/usernames/users",
+            json={"usernames": [username], "excludeBannedUsers": True},
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+    except Exception:
+        return None
+
+    if not data.get("data"):
+        return None
+
+    user_data = data["data"][0]
+    user_id = user_data.get("id")
+    name = user_data.get("name", username)
+    display_name = user_data.get("displayName", name)
+
+    created_at = "알 수 없음"
+    try:
+        async with session.get(f"https://users.roblox.com/v1/users/{user_id}") as resp:
+            if resp.status == 200:
+                detail = await resp.json()
+                raw_date = detail.get("created")
+                if raw_date:
+                    created_at = datetime.fromisoformat(
+                        raw_date.replace("Z", "+00:00")
+                    ).strftime("%Y년 %m월 %d일")
+    except Exception:
+        pass
+
+    past_names = []
+    try:
+        async with session.get(
+            f"https://users.roblox.com/v1/users/{user_id}/username-history"
+        ) as resp:
+            if resp.status == 200:
+                hist = await resp.json()
+                past_names = [i.get("name") for i in hist.get("data", []) if i.get("name")]
+    except Exception:
+        pass
+
+    thumb_url = await get_roblox_avatar(user_id, session)
+
+    return {
+        "user_id": user_id,
+        "name": name,
+        "display_name": display_name,
+        "created_at": created_at,
+        "past_names": past_names,
+        "thumb_url": thumb_url,
+    }
+
+
+# ==================== 모달 ====================
+class ItemModal(discord.ui.Modal, title="🔍 한정판 아이템 시세 조회"):
+    item_id_input = discord.ui.TextInput(label="아이템 ID", placeholder="예: 10159600649", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            item_id = int(self.item_id_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ 올바른 숫자를 입력해주세요.", ephemeral=True)
+        if item_id <= 0:
+            return await interaction.response.send_message("❌ 1 이상의 ID를 입력해주세요.", ephemeral=True)
+
+        await interaction.response.defer(thinking=True)
+        embed = await fetch_item_embed(item_id)
+        if not embed:
+            await interaction.followup.send("⚠️ 존재하지 않거나 한정판이 아닌 아이템 ID입니다.", ephemeral=True)
+        else:
+            await interaction.followup.send(embed=embed)
+
+
+class KRWCalcModal(discord.ui.Modal, title="💵 원화 기준 환산"):
+    krw_input = discord.ui.TextInput(label="원화 금액 (KRW)", placeholder="예: 10000", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            krw = int(self.krw_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ 숫자를 입력해주세요.", ephemeral=True)
+        if krw <= 0:
+            return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
+        robux = int(krw / 10000 * 1250)
+        embed = discord.Embed(title="💱 환산 결과", description=f"💵 **{krw:,}원**\n➡️ **{robux:,} R$**", color=0x57F287)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class RobuxReverseModal(discord.ui.Modal, title="💰 로벅스 기준 역환산"):
+    robux_input = discord.ui.TextInput(label="로벅스 금액 (R$)", placeholder="예: 1250", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            robux = int(self.robux_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ 숫자를 입력해주세요.", ephemeral=True)
+        if robux <= 0:
+            return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
+        krw = int(robux / 1250 * 10000)
+        embed = discord.Embed(title="💱 역환산 결과", description=f"💰 **{robux:,} R$**\n➡️ 약 **{krw:,}원**", color=0x57F287)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class FeeCalcModal(discord.ui.Modal, title="🏷️ 30% 수수료 계산기"):
+    robux_input = discord.ui.TextInput(label="총 로벅스", placeholder="예: 1000", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            amount = int(self.robux_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ 숫자를 입력해주세요.", ephemeral=True)
+        if amount <= 0:
+            return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
+        received = int(amount * 0.7)
+        embed = discord.Embed(title="📊 수수료 정산 내역", color=0xFEE75C)
+        embed.add_field(name="📦 입력 금액", value=f"`{amount:,} R$`", inline=False)
+        embed.add_field(name="💸 수수료 (30%)", value=f"`{amount - received:,} R$`", inline=False)
+        embed.add_field(name="✨ 실수령액 (70%)", value=f"`{received:,} R$`", inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class BankActionModal(discord.ui.Modal):
+    def __init__(self, action_type: str):
+        self.action_type = action_type
+        super().__init__(title="🏦 통장 입금" if action_type == "deposit" else "🏦 통장 출금")
+        self.amount_input = discord.ui.TextInput(label="금액 (R$)", placeholder="예: 5000", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            amount = int(self.amount_input.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("❌ 숫자를 입력해주세요.", ephemeral=True)
+        if amount <= 0:
+            return await interaction.response.send_message("❌ 0보다 큰 금액을 입력해주세요.", ephemeral=True)
+
+        uid = interaction.user.id
+        if uid not in user_bank:
+            user_bank[uid] = 0
+
+        if self.action_type == "deposit":
+            user_bank[uid] += amount
+            await interaction.response.send_message(
+                f"📥 **{amount:,} R$**가 입금되었습니다.\n🔹 현재 잔액: `{user_bank[uid]:,} R$`",
+                ephemeral=True,
+            )
+        else:
+            if user_bank[uid] < amount:
+                await interaction.response.send_message(
+                    f"❌ 잔액이 부족합니다! (현재 잔액: `{user_bank[uid]:,} R$`)",
+                    ephemeral=True,
+                )
+            else:
+                user_bank[uid] -= amount
+                await interaction.response.send_message(
+                    f"📤 **{amount:,} R$**가 출금되었습니다.\n🔹 현재 잔액: `{user_bank[uid]:,} R$`",
+                    ephemeral=True,
+                )
+
+
+class RobloxVerifyModal(discord.ui.Modal, title="🛡️ 로블록스 계정 연동"):
+    roblox_name = discord.ui.TextInput(label="로블록스 아이디", placeholder="정확한 아이디 입력", required=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            return await interaction.response.send_message("❌ 서버(길드)에서만 사용할 수 있습니다.", ephemeral=True)
+
+        nickname = self.roblox_name.value.strip()
+        if not nickname:
+            return await interaction.response.send_message("❌ 아이디를 입력해주세요.", ephemeral=True)
+
+        role = discord.utils.get(interaction.guild.roles, name=VERIFIED_ROLE_NAME)
+        if not role:
+            return await interaction.response.send_message(
+                f"❌ 서버에 '{VERIFIED_ROLE_NAME}' 역할이 없습니다.", ephemeral=True
+            )
+
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        info = await get_roblox_user_info(nickname)
+        if not info:
+            return await interaction.followup.send(
+                "❌ 존재하지 않는 로블록스 아이디이거나 API 오류입니다.", ephemeral=True
+            )
+
+        # 역할 부여
+        try:
+            if isinstance(interaction.user, discord.Member):
+                await interaction.user.add_roles(role, reason="로블록스 계정 인증")
+        except (discord.Forbidden, discord.HTTPException) as e:
+            return await interaction.followup.send(f"❌ 역할 부여 실패: `{e}`", ephemeral=True)
+
+        await interaction.followup.send("✅ 연동 완료! 역할이 부여되었습니다.", ephemeral=True)
+
+        # 인증 로그
+        try:
+            past_str = ", ".join(f"`{n}`" for n in info["past_names"]) if info["past_names"] else "없음"
+            embed = discord.Embed(title="✨ 새로운 플레이어 인증 완료!", color=0x57F287)
+            embed.add_field(name="👤 디스코드 유저", value=f"{interaction.user.mention} (`{interaction.user}`)", inline=False)
+            embed.add_field(name="🎮 로블록스 아이디", value=f"`{info['name']}`", inline=False)
+            embed.add_field(name="📛 표시 이름", value=f"`{info['display_name']}`", inline=False)
+            embed.add_field(name="🆔 로블록스 숫자 ID", value=f"`{info['user_id']}`", inline=False)
+            embed.add_field(name="📅 계정 생성일", value=f"`{info['created_at']}`", inline=False)
+            embed.add_field(name="📜 과거 사용 아이디", value=past_str, inline=False)
+            if info["thumb_url"]:
+                embed.set_thumbnail(url=info["thumb_url"])
+
+            target_channel = await _find_channel(
+                interaction.guild, PLAYER_CHANNEL_KEYWORD, interaction.channel
+            )
+            await target_channel.send(
+                content=f"{interaction.user.mention} 님의 연동 정보입니다.", embed=embed
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+
+class ReportModal(discord.ui.Modal, title="🚨 유저 블랙리스트 신고"):
+    roblox_name = discord.ui.TextInput(label="신고할 로블록스 아이디", placeholder="정확한 아이디 입력", required=True)
+    report_reason = discord.ui.TextInput(
+        label="신고 사유",
+        placeholder="예: 사기, 핵 사용, 욕설 등",
+        style=discord.TextStyle.paragraph,
+        required=True,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.guild is None:
+            return await interaction.response.send_message("❌ 서버(길드)에서만 사용할 수 있습니다.", ephemeral=True)
+
+        nickname = self.roblox_name.value.strip()
+        reason = self.report_reason.value.strip()
+        if not nickname or not reason:
+            return await interaction.response.send_message("❌ 아이디와 사유를 모두 입력해주세요.", ephemeral=True)
+
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        info = await get_roblox_user_info(nickname)
+        if not info:
+            return await interaction.followup.send(
+                "❌ 존재하지 않는 로블록스 아이디이거나 API 오류입니다.", ephemeral=True
+            )
+
+        try:
+            past_str = ", ".join(f"`{n}`" for n in info["past_names"]) if info["past_names"] else "없음"
+            embed = discord.Embed(title="🚨 데스볼 블랙리스트 등록", color=0xED4245)
+            embed.add_field(name="👤 신고자", value=f"{interaction.user.mention} (`{interaction.user}`)", inline=False)
+            embed.add_field(name="🎮 로블록스 아이디", value=f"`{info['name']}`", inline=False)
+            embed.add_field(name="📛 표시 이름", value=f"`{info['display_name']}`", inline=False)
+            embed.add_field(name="🆔 로블록스 숫자 ID", value=f"`{info['user_id']}`", inline=False)
+            embed.add_field(name="📅 계정 생성일", value=f"`{info['created_at']}`", inline=False)
+            embed.add_field(name="📜 과거 사용 아이디", value=past_str, inline=False)
+            embed.add_field(name="📝 신고 사유", value=reason, inline=False)
+            if info["thumb_url"]:
+                embed.set_thumbnail(url=info["thumb_url"])
+
+            target_channel = await _find_channel(
+                interaction.guild, BLACKLIST_CHANNEL_KEYWORD, interaction.channel
+            )
+            await target_channel.send(embed=embed)
+            await interaction.followup.send("✅ 성공적으로 블랙리스트에 신고(등록)되었습니다!", ephemeral=True)
+        except (discord.Forbidden, discord.HTTPException) as e:
+            await interaction.followup.send(f"❌ 처리 중 문제가 발생했습니다: `{e}`", ephemeral=True)
+
+
+# ==================== 영구 뷰 ====================
+class TradeCalcView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="시세 검색", style=discord.ButtonStyle.primary, emoji="🔍",
+                       custom_id="calc_search", row=0)
+    async def s(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(ItemModal())
+
+    @discord.ui.button(label="원화 계산", style=discord.ButtonStyle.success, emoji="🟢",
+                       custom_id="calc_krw", row=0)
+    async def k(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(KRWCalcModal())
+
+    @discord.ui.button(label="로벅스 역계산", style=discord.ButtonStyle.secondary, emoji="💵",
+                       custom_id="calc_rev", row=0)
+    async def r(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(RobuxReverseModal())
+
+    @discord.ui.button(label="30% 수수료", style=discord.ButtonStyle.secondary, emoji="🏷️",
+                       custom_id="calc_fee", row=1)
+    async def f(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(FeeCalcModal())
+
+    @discord.ui.button(label="10% 공제 토글", style=discord.ButtonStyle.danger, emoji="✂️",
+                       custom_id="calc_toggle", row=1)
+    async def t(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_message("🔄 출금 시 10% 공제 상태가 변경되었습니다.", ephemeral=True)
+
+    @discord.ui.button(label="환율 설정", style=discord.ButtonStyle.secondary, emoji="⚙️",
+                       custom_id="calc_rate", row=2)
+    async def sr(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_message("⚙️ 환율 설정 시스템 (준비 중)", ephemeral=True)
+
+    @discord.ui.button(label="가감액 설정", style=discord.ButtonStyle.secondary, emoji="⚖️",
+                       custom_id="calc_offset", row=2)
+    async def so(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_message("⚖️ 가감액 설정 시스템 (준비 중)", ephemeral=True)
+
+    @discord.ui.button(label="통장 입금", style=discord.ButtonStyle.success, emoji="📥",
+                       custom_id="calc_dep", row=3)
+    async def dep(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(BankActionModal("deposit"))
+
+    @discord.ui.button(label="통장 출금", style=discord.ButtonStyle.danger, emoji="📤",
+                       custom_id="calc_wit", row=3)
+    async def wit(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(BankActionModal("withdraw"))
+
+
+class VerifyView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="로블록스 계정 연동하기", style=discord.ButtonStyle.success,
+                       emoji="🔗", custom_id="verify_btn")
+    async def v(self, i: discord.Interaction, b: discord.ui.Button):
+        await i.response.send_modal(RobloxVerifyModal())
+
+
+class ReportView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="유저 신고하기", style=discord.ButtonStyle.danger,
+                       emoji="🚨", custom_id="report_btn")
+    async def report_btn_callback(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ReportModal())
+
+
+# ==================== 봇 클래스 ====================
+class TierBot(commands.Bot):
+    async def setup_hook(self):
+        _get_session()
+        self.add_view(TradeCalcView())
+        self.add_view(VerifyView())
+        self.add_view(ReportView())
+
+    async def on_ready(self):
+        print(f"로그인 완료: {self.user}")
+
+    async def close(self):
+        await _close_session()
+        await super().close()
+
+
+bot = TierBot(command_prefix="!", intents=intents)
+
+
+# ==================== 글로벌 에러 핸들러 ====================
+@bot.event
+async def on_command_error(ctx: commands.Context, error: Exception):
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    if isinstance(error, commands.MissingPermissions):
+        try:
+            await ctx.message.delete()
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            pass
+        msg = await ctx.send("❌ 이 명령어를 실행할 권한이 없습니다.")
+        return await _safe_delete(msg)
+
+    if isinstance(error, commands.CommandInvokeError):
+        error = error.original
+
+    if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument, commands.UserInputError)):
+        try:
+            await ctx.message.delete()
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            pass
+        cmd = ctx.command.name if ctx.command else "명령어"
+        msg = await ctx.send(f"❌ 사용법이 잘못되었습니다. `!{cmd}` 형식을 확인해주세요.")
+        return await _safe_delete(msg)
+
+    print(f"[command error] {ctx.command}: {error!r}")
+
+
+# ==================== 명령어 ====================
+@bot.command(name="인증")
+async def cmd_verify(ctx: commands.Context):
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+    embed = discord.Embed(
+        title="🛡️ 로블록스 디스코드 연동 인증",
+        description="아래 버튼을 눌러 본인의 아이디를 입력하고 인증하세요!",
+        color=0x57F287,
+    )
+    await ctx.send(embed=embed, view=VerifyView())
+
+
+@bot.command(name="신고패널")
+@commands.has_permissions(manage_messages=True)
+async def cmd_report_panel(ctx: commands.Context):
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+    embed = discord.Embed(
+        title="🚨 데스볼 블랙리스트 신고 패널",
+        description=(
+            "아래 버튼을 눌러 신고할 유저의 로블록스 아이디와 사유를 입력하세요.\n"
+            "제출된 정보는 `#black-list` 채널에 자동으로 등록됩니다."
+        ),
+        color=0xED4245,
+    )
+    await ctx.send(embed=embed, view=ReportView())
+
+
+@bot.command(name="티어등록")
+@commands.has_permissions(manage_messages=True)
+async def cmd_tier_add(ctx: commands.Context, rank: int = None, roblox_name: str = None):
+    """사용법: !티어등록 [순위] [로블록스아이디]"""
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+    if rank is None or roblox_name is None:
+        msg = await ctx.send("❌ 사용법: `!티어등록 [순위] [로블록스아이디]` (예: `!티어등록 1 orxmel`)")
+        return await _safe_delete(msg)
+
+    roblox_name = roblox_name.strip()
+    if not roblox_name:
+        msg = await ctx.send("❌ 로블록스 아이디를 입력해주세요.")
+        return await _safe_delete(msg)
+
+    max_rank = len(korean_tiers) + 1
+    if rank < 1 or rank > max_rank:
+        msg = await ctx.send(f"❌ 순위는 **1 ~ {max_rank}** 사이여야 합니다. (연속 순위 유지)")
+        return await _safe_delete(msg)
+
+    if _has_duplicate(roblox_name):
+        msg = await ctx.send(f"⚠️ `{roblox_name}` 은(는) 이미 티어표에 등록되어 있습니다.")
+        return await _safe_delete(msg)
+
+    if not _add_tier(rank, roblox_name):
+        msg = await ctx.send("❌ 티어 등록에 실패했습니다.")
+        return await _safe_delete(msg)
+
+    await _refresh_tier_embed(ctx.guild, ctx.channel)
+
+
+@bot.command(name="티어삭제")
+@commands.has_permissions(manage_messages=True)
+async def cmd_tier_remove(ctx: commands.Context, rank: int = None):
+    """사용법: !티어삭제 [순위]"""
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+    if rank is None:
+        msg = await ctx.send("❌ 사용법: `!티어삭제 [순위숫자]` (예: `!티어삭제 1`)")
+        return await _safe_delete(msg)
+
+    if rank not in korean_tiers:
+        msg = await ctx.send(f"⚠️ **{rank}위**에 등록된 유저가 없습니다. (현재 인원: {len(korean_tiers)}명)")
+        return await _safe_delete(msg)
+
+    removed_name = korean_tiers[rank]
+    _remove_tier(rank)
+    await _refresh_tier_embed(ctx.guild, ctx.channel)
+
+    msg = await ctx.send(f"✅ **{rank}위** `{removed_name}` 님이 삭제되었습니다.")
+    await _safe_delete(msg)
+
+
+@bot.command(name="티어초기화")
+@commands.has_permissions(manage_messages=True)
+async def cmd_tier_clear(ctx: commands.Context):
+    """사용법: !티어초기화"""
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+    korean_tiers.clear()
+    await _refresh_tier_embed(ctx.guild, ctx.channel)
+
+    msg = await ctx.send("🧹 티어표가 초기화되었습니다.")
+    await _safe_delete(msg)
+
+
+@bot.command(name="로벅스")
+async def cmd_robux(ctx: commands.Context):
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+    embed = discord.Embed(
+        title="💰 로블록스 로벅스 거래 계산기",
+        description=(
+            "버튼을 클릭하여 원하는 계산을 편리하게 진행하세요!\n\n"
+            "📌 **현재 적용 환율:** 10,000원당 `1,250 R$`\n"
+            "➕ **추가/차감 가감액:** `+0 R$`\n"
+            "🏦 **통장 잔액:** 입/출금 버튼 사용 시 확인됩니다.\n"
+            "✂️ **출금 시 10% 공제:** 🔴 `꺼짐`"
+        ),
+        color=0xFEE75C,
+    )
+    await ctx.send(embed=embed, view=TradeCalcView())
+
+
+@bot.command(name="한정판")
+async def cmd_limited(ctx: commands.Context, item_id: str = None):
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+    if item_id is None:
+        embed = discord.Embed(
+            title="🔍 한정판 시세 검색",
+            description="`!한정판 [아이템ID]` 형식으로 입력하거나 아래 버튼을 누르세요.",
+            color=0x3498DB,
+        )
+        view = discord.ui.View()
+        btn = discord.ui.Button(label="시세 검색하기", style=discord.ButtonStyle.primary, emoji="🔍")
+
+        async def btn_cb(interaction: discord.Interaction):
+            await interaction.response.send_modal(ItemModal())
+
+        btn.callback = btn_cb
+        view.add_item(btn)
+        await ctx.send(embed=embed, view=view)
+        return
+
+    try:
+        item_id_int = int(item_id.strip())
+    except (ValueError, AttributeError):
+        msg = await ctx.send("❌ 아이템 ID는 숫자여야 합니다.")
+        return await _safe_delete(msg)
+
+    if item_id_int <= 0:
+        msg = await ctx.send("❌ 1 이상의 ID를 입력해주세요.")
+        return await _safe_delete(msg)
+
+    embed = await fetch_item_embed(item_id_int)
+    if not embed:
+        msg = await ctx.send("⚠️ 존재하지 않거나 한정판이 아닌 아이템 ID입니다.")
+        await _safe_delete(msg, delay=5)
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="청소")
+@commands.has_permissions(manage_messages=True)
+async def cmd_clear(ctx: commands.Context, amount: int = 10):
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+    if amount < 1 or amount > 1000:
+        msg = await ctx.send("❌ 청소 개수는 **1 ~ 1000** 사이여야 합니다.")
+        return await _safe_delete(msg)
+
+    deleted = await _safe_purge(ctx.channel, limit=amount)
+    msg = await ctx.channel.send(f"🧹 **{len(deleted)}개**의 메시지를 청소했습니다!")
+    await _safe_delete(msg, delay=3)
+
+
+@bot.command(name="봇청소")
+@commands.has_permissions(manage_messages=True)
+async def cmd_bot_clear(ctx: commands.Context, amount: int = 20):
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+
+    if amount < 1 or amount > 1000:
+        msg = await ctx.send("❌ 청소 개수는 **1 ~ 1000** 사이여야 합니다.")
+        return await _safe_delete(msg)
+
+    deleted = await _safe_purge(ctx.channel, limit=amount, check=lambda m: m.author == bot.user)
+    msg = await ctx.channel.send(f"🧹 봇 메시지 **{len(deleted)}개**를 청소했습니다!")
+    await _safe_delete(msg, delay=3)
+
+
+# ==================== 실행 ====================
+if __name__ == "__main__":
+    token = os.getenv("TOKEN")
+    if not token:
+        print("Error: TOKEN 환경 변수가 설정되지 않았습니다!")
+    else:
+        bot.run(token)
