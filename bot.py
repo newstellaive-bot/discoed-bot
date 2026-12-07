@@ -17,10 +17,11 @@ BLACKLIST_CHANNEL_KEYWORD = "black-list"
 PLAYER_CHANNEL_KEYWORD = "한국인-플레이어"
 VERIFIED_ROLE_NAME = "Verified"
 
-# 💡 비속어 필터 목록 ("존나" 추가 완료)
+# 💡 비속어 필터 목록
 FORBIDDEN_WORDS = [
     "ㅂㅅ", "시발", "개새끼", "ㅅㅂ", "병신", "ㄱㅅㄲ", 
-    "븅신", "빙신", "비유우웅신", "씨발", "지랄", "ㅈㄹ", "존나"
+    "븅신", "빙신", "비유우웅신", "씨발", "지랄", "ㅈㄹ",
+    "존나", "병1신", "뷰우웅신", "니애미", "섹스", ".신"
 ]
 
 # ==================== 인텐트 / 봇 ====================
@@ -32,6 +33,9 @@ intents.members = True
 korean_tiers: dict = {}         
 tier_message_ids: dict = {}     
 _bot_session = None             
+
+# 💡 [추가] 유저별 최근 메시지 기록 (도배 우회 방어용)
+recent_messages: dict = {}
 
 CURRENT_RATE = {
     "krw": 10000,
@@ -52,9 +56,7 @@ else:
 def normalize_text(text: str) -> str:
     """
     띄어쓰기, 줄바꿈(엔터), 마침표, 특수문자를 모두 제거하여 텍스트를 비교 가능하게 만듭니다.
-    예: "병\n신" -> "병신", "존 나" -> "존나"
     """
-    # 한글, 영어, 숫자를 제외한 모든 문자(공백, 특수문자, \n 등)를 제거합니다.
     text = re.sub(r'[^a-zA-Z0-9가-힣ㄱ-ㅎㅏ-ㅣ]', '', text)
     return text.lower()
 
@@ -595,15 +597,26 @@ async def on_command_error(ctx: commands.Context, error: Exception):
 async def on_message(message: discord.Message):
     if message.author.bot: return
 
-    # 💡 텍스트 정규화 (띄어쓰기, 줄바꿈, 특수문자 제거)
-    normalized_content = normalize_text(message.content)
+    # 💡 1. 현재 메시지 정규화
+    current_content = normalize_text(message.content)
+    
+    # 💡 2. 이전 메시지 가져오기 (없으면 빈 문자열)
+    prev_content = recent_messages.get(message.author.id, "")
+    
+    # 💡 3. 이전 메시지 + 현재 메시지 합치기
+    combined_content = prev_content + current_content
+    
+    # 💡 4. 최근 메시지 기록 업데이트 (다음 메시지 검사를 위해)
+    recent_messages[message.author.id] = current_content
 
-    # 💡 정규화된 텍스트에서 비속어 검사
-    if any(word in normalized_content for word in FORBIDDEN_WORDS):
+    # 💡 5. 결합된 텍스트에서 비속어 검사
+    if any(word in combined_content for word in FORBIDDEN_WORDS):
         if isinstance(message.author, discord.Member):
             try:
-                await message.author.timeout(timedelta(minutes=1), reason="비속어 사용")
+                await message.author.timeout(timedelta(minutes=1), reason="비속어 사용 (우회 시도 포함)")
                 await message.channel.send(f"🤬 {message.author.mention} 님은 비속어를 사용하여 **1분 동안 타임아웃**되었습니다.")
+                # 제재 후 기록 초기화 (타임아웃 중에 또 검사되는 것 방지)
+                recent_messages[message.author.id] = ""
             except discord.Forbidden:
                 await message.channel.send("❌ 타임아웃 권한이 없어 제재하지 못했습니다. (봇에게 `멤버 타임아웃` 권한을 주세요.)")
             except Exception as e:
