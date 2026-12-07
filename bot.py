@@ -1,5 +1,6 @@
 import os
 import ast
+import re
 import operator as op
 from datetime import datetime, timedelta
 
@@ -16,10 +17,10 @@ BLACKLIST_CHANNEL_KEYWORD = "black-list"
 PLAYER_CHANNEL_KEYWORD = "한국인-플레이어"
 VERIFIED_ROLE_NAME = "Verified"
 
-# 💡 비속어 필터 목록 ("지랄", "ㅈㄹ" 추가 완료)
+# 💡 비속어 필터 목록 ("존나" 추가 완료)
 FORBIDDEN_WORDS = [
     "ㅂㅅ", "시발", "개새끼", "ㅅㅂ", "병신", "ㄱㅅㄲ", 
-    "븅신", "빙신", "비유우웅신", "씨발", "지랄", "ㅈㄹ"
+    "븅신", "빙신", "비유우웅신", "씨발", "지랄", "ㅈㄹ", "존나"
 ]
 
 # ==================== 인텐트 / 봇 ====================
@@ -46,6 +47,16 @@ if GEMINI_API_KEY:
 else:
     ai_client = None
     print("🚨 경고: GEMINI_API_KEY 환경 변수가 없어 AI 기능이 비활성화됩니다.")
+
+# ==================== 💡 텍스트 정규화 (우회 방어) ====================
+def normalize_text(text: str) -> str:
+    """
+    띄어쓰기, 줄바꿈(엔터), 마침표, 특수문자를 모두 제거하여 텍스트를 비교 가능하게 만듭니다.
+    예: "병\n신" -> "병신", "존 나" -> "존나"
+    """
+    # 한글, 영어, 숫자를 제외한 모든 문자(공백, 특수문자, \n 등)를 제거합니다.
+    text = re.sub(r'[^a-zA-Z0-9가-힣ㄱ-ㅎㅏ-ㅣ]', '', text)
+    return text.lower()
 
 # ==================== 안전한 수학 계산기 파서 ====================
 ALLOWED_OPERATORS = {
@@ -584,8 +595,11 @@ async def on_command_error(ctx: commands.Context, error: Exception):
 async def on_message(message: discord.Message):
     if message.author.bot: return
 
-    # 💡 비속어 필터링 및 1분 타임아웃
-    if any(word in message.content for word in FORBIDDEN_WORDS):
+    # 💡 텍스트 정규화 (띄어쓰기, 줄바꿈, 특수문자 제거)
+    normalized_content = normalize_text(message.content)
+
+    # 💡 정규화된 텍스트에서 비속어 검사
+    if any(word in normalized_content for word in FORBIDDEN_WORDS):
         if isinstance(message.author, discord.Member):
             try:
                 await message.author.timeout(timedelta(minutes=1), reason="비속어 사용")
