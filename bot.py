@@ -1,7 +1,7 @@
 import os
 import ast
 import operator as op
-from datetime import datetime, timedelta  # 💡 timedelta 추가
+from datetime import datetime, timedelta
 
 import aiohttp
 import discord
@@ -16,8 +16,11 @@ BLACKLIST_CHANNEL_KEYWORD = "black-list"
 PLAYER_CHANNEL_KEYWORD = "한국인-플레이어"
 VERIFIED_ROLE_NAME = "Verified"
 
-# 💡 비속어 필터 목록 추가
-FORBIDDEN_WORDS = ["ㅂㅅ", "시발", "개새끼", "ㅅㅂ", "병신", "ㄱㅅㄲ"]
+# 💡 비속어 필터 목록 ("지랄", "ㅈㄹ" 추가 완료)
+FORBIDDEN_WORDS = [
+    "ㅂㅅ", "시발", "개새끼", "ㅅㅂ", "병신", "ㄱㅅㄲ", 
+    "븅신", "빙신", "비유우웅신", "씨발", "지랄", "ㅈㄹ"
+]
 
 # ==================== 인텐트 / 봇 ====================
 intents = discord.Intents.default()
@@ -581,18 +584,17 @@ async def on_command_error(ctx: commands.Context, error: Exception):
 async def on_message(message: discord.Message):
     if message.author.bot: return
 
-    # 💡 [추가] 비속어 필터링 및 1분 타임아웃
+    # 💡 비속어 필터링 및 1분 타임아웃
     if any(word in message.content for word in FORBIDDEN_WORDS):
         if isinstance(message.author, discord.Member):
             try:
-                # 1분(60초) 타임아웃 적용
                 await message.author.timeout(timedelta(minutes=1), reason="비속어 사용")
                 await message.channel.send(f"🤬 {message.author.mention} 님은 비속어를 사용하여 **1분 동안 타임아웃**되었습니다.")
             except discord.Forbidden:
                 await message.channel.send("❌ 타임아웃 권한이 없어 제재하지 못했습니다. (봇에게 `멤버 타임아웃` 권한을 주세요.)")
             except Exception as e:
                 await message.channel.send(f"❌ 타임아웃 처리 중 오류 발생: `{e}`")
-        return # 제재 후 명령어나 AI 대답이 실행되지 않도록 여기서 종료
+        return
 
     await bot.process_commands(message)
     
