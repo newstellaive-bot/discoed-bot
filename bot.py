@@ -1,7 +1,7 @@
 import os
 import ast
 import operator as op
-from datetime import datetime
+from datetime import datetime, timedelta  # 💡 timedelta 추가
 
 import aiohttp
 import discord
@@ -15,6 +15,9 @@ TIER_CHANNEL_KEYWORD = "korean-tier"
 BLACKLIST_CHANNEL_KEYWORD = "black-list"
 PLAYER_CHANNEL_KEYWORD = "한국인-플레이어"
 VERIFIED_ROLE_NAME = "Verified"
+
+# 💡 비속어 필터 목록 추가
+FORBIDDEN_WORDS = ["ㅂㅅ", "시발", "개새끼", "ㅅㅂ", "병신", "ㄱㅅㄲ"]
 
 # ==================== 인텐트 / 봇 ====================
 intents = discord.Intents.default()
@@ -31,7 +34,7 @@ CURRENT_RATE = {
     "robux": 1250
 }
 
-# ==================== AI 설정 (최신 모델 적용) ====================
+# ==================== AI 설정 ====================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     ai_client = genai.Client(api_key=GEMINI_API_KEY)
@@ -577,7 +580,22 @@ async def on_command_error(ctx: commands.Context, error: Exception):
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot: return
+
+    # 💡 [추가] 비속어 필터링 및 1분 타임아웃
+    if any(word in message.content for word in FORBIDDEN_WORDS):
+        if isinstance(message.author, discord.Member):
+            try:
+                # 1분(60초) 타임아웃 적용
+                await message.author.timeout(timedelta(minutes=1), reason="비속어 사용")
+                await message.channel.send(f"🤬 {message.author.mention} 님은 비속어를 사용하여 **1분 동안 타임아웃**되었습니다.")
+            except discord.Forbidden:
+                await message.channel.send("❌ 타임아웃 권한이 없어 제재하지 못했습니다. (봇에게 `멤버 타임아웃` 권한을 주세요.)")
+            except Exception as e:
+                await message.channel.send(f"❌ 타임아웃 처리 중 오류 발생: `{e}`")
+        return # 제재 후 명령어나 AI 대답이 실행되지 않도록 여기서 종료
+
     await bot.process_commands(message)
+    
     if "주리" in message.content:
         if not ai_client: return await message.reply("❌ AI 기능이 비활성화되어 있습니다. (GEMINI_API_KEY 누락)")
         question = message.content.replace("주리", "").strip()
