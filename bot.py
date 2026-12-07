@@ -35,7 +35,6 @@ CURRENT_RATE = {
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if GEMINI_API_KEY:
     ai_client = genai.Client(api_key=GEMINI_API_KEY)
-    # 💡 1.5-flash는 퇴역했으므로, 현재 안정적으로 지원되는 최신 모델(2.5-flash)로 교체
     AI_MODEL_NAME = 'gemini-2.5-flash'
     AI_SYSTEM_INSTRUCTION = "당신의 이름은 '주리'입니다. 디스코드 서버에서 유저들과 대화하는 친절하고 귀여운 AI 비서입니다. 항상 한국어로 자연스럽고 다정하게 대답해 주세요. 너무 길지 않게 핵심만 말해주세요."
 else:
@@ -414,8 +413,18 @@ class ApprovalView(discord.ui.View):
         if not member: return await interaction.response.send_message("❌ 해당 유저가 서버에 없습니다.", ephemeral=True)
         role = discord.utils.get(guild.roles, name=VERIFIED_ROLE_NAME)
         if not role: return await interaction.response.send_message(f"❌ 서버에 '{VERIFIED_ROLE_NAME}' 역할이 없습니다.", ephemeral=True)
-        try: await member.add_roles(role, reason=f"{interaction.user} 에 의해 인증 승인됨")
-        except discord.Forbidden: return await interaction.response.send_message("❌ 봇의 권한이 부족하여 역할을 부여할 수 없습니다.", ephemeral=True)
+        
+        try:
+            await member.add_roles(role, reason=f"{interaction.user} 에 의해 인증 승인됨")
+        except discord.Forbidden:
+            return await interaction.response.send_message(
+                "❌ **역할을 부여할 수 없습니다.**\n"
+                "디스코드 서버 설정에서 다음 2가지를 확인해 주세요:\n"
+                "1. 봇의 역할이 **'Verified' 역할보다 위**에 있는지 확인\n"
+                "2. 봇의 역할에 **'역할 관리' 권한**이 켜져 있는지 확인\n"
+                "*(설정 ➡️ 역할 메뉴에서 확인 가능합니다.)*",
+                ephemeral=True
+            )
 
         past_str = ", ".join(f"`{n}`" for n in self.roblox_info["past_names"]) if self.roblox_info["past_names"] else "없음"
         embed = discord.Embed(title="✨ 새로운 플레이어 인증 완료!", color=0x57F287)
@@ -565,44 +574,25 @@ async def on_command_error(ctx: commands.Context, error: Exception):
         msg = await ctx.send(f"❌ 사용법이 잘못되었습니다. `!{cmd}` 형식을 확인해주세요.")
         return await _safe_delete(msg)
 
-# 💡 [수정] 최신 모델 호출부
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot:
-        return
-
+    if message.author.bot: return
     await bot.process_commands(message)
-
     if "주리" in message.content:
-        if not ai_client:
-            await message.reply("❌ AI 기능이 비활성화되어 있습니다. (GEMINI_API_KEY 누락)")
-            return
-            
+        if not ai_client: return await message.reply("❌ AI 기능이 비활성화되어 있습니다. (GEMINI_API_KEY 누락)")
         question = message.content.replace("주리", "").strip()
-
-        if not question:
-            await message.reply("네, 불렀어요? 🐰 무엇이든 물어보세요!")
-            return
-
+        if not question: return await message.reply("네, 불렀어요? 🐰 무엇이든 물어보세요!")
         async with message.channel.typing():
             try:
                 response = await ai_client.aio.models.generate_content(
                     model=AI_MODEL_NAME,
                     contents=question,
-                    config=types.GenerateContentConfig(
-                        system_instruction=AI_SYSTEM_INSTRUCTION,
-                    ),
+                    config=types.GenerateContentConfig(system_instruction=AI_SYSTEM_INSTRUCTION),
                 )
-                
-                if not response.text:
-                    await message.reply("⚠️ 대답을 생성할 수 없는 질문입니다. (안전 필터 작동)")
-                    return
-
+                if not response.text: return await message.reply("⚠️ 대답을 생성할 수 없는 질문입니다. (안전 필터 작동)")
                 reply_text = response.text
-                if len(reply_text) > 1990:
-                    reply_text = reply_text[:1990] + "..."
+                if len(reply_text) > 1990: reply_text = reply_text[:1990] + "..."
                 await message.reply(reply_text)
-                
             except Exception as e:
                 error_str = str(e)
                 print(f"[AI Error] {error_str}")
@@ -696,18 +686,30 @@ async def cmd_limited(ctx: commands.Context, item_id: str = None):
 async def cmd_clear(ctx: commands.Context, amount: int = 10):
     try: await ctx.message.delete()
     except Exception: pass
-    if amount < 1 or amount > 1000: return await _safe_delete(await ctx.send("❌ 1 ~ 1000 사이로 입력하세요."))
-    deleted = await _safe_purge(ctx.channel, limit=amount)
-    await _safe_delete(await ctx.channel.send(f"🧹 **{len(deleted)}개**의 메시지를 청소했습니다!"), delay=3)
+    if amount < 1 or amount > 1000: return await _safe_delete(await ctx.send("❌ 청소 개수는 **1 ~ 1000** 사이여야 합니다."))
+    try:
+        deleted = await ctx.channel.purge(limit=amount)
+        msg = await ctx.channel.send(f"🧹 **{len(deleted)}개**의 메시지를 청소했습니다!")
+        await _safe_delete(msg, delay=3)
+    except discord.Forbidden:
+        await ctx.send("❌ **권한 부족:** 봇에게 `메시지 관리` 권한이 없거나, 삭제하려는 메시지가 14일이 지나서 지울 수 없습니다.")
+    except Exception as e:
+        await ctx.send(f"❌ 오류 발생: `{e}`")
 
 @bot.command(name="봇청소")
 @commands.has_permissions(manage_messages=True)
 async def cmd_bot_clear(ctx: commands.Context, amount: int = 20):
     try: await ctx.message.delete()
     except Exception: pass
-    if amount < 1 or amount > 1000: return await _safe_delete(await ctx.send("❌ 1 ~ 1000 사이로 입력하세요."))
-    deleted = await _safe_purge(ctx.channel, limit=amount, check=lambda m: m.author == bot.user)
-    await _safe_delete(await ctx.channel.send(f"🧹 봇 메시지 **{len(deleted)}개**를 청소했습니다!"), delay=3)
+    if amount < 1 or amount > 1000: return await _safe_delete(await ctx.send("❌ 청소 개수는 **1 ~ 1000** 사이여야 합니다."))
+    try:
+        deleted = await ctx.channel.purge(limit=amount, check=lambda m: m.author == bot.user)
+        msg = await ctx.channel.send(f"🧹 봇 메시지 **{len(deleted)}개**를 청소했습니다!")
+        await _safe_delete(msg, delay=3)
+    except discord.Forbidden:
+        await ctx.send("❌ **권한 부족:** 봇에게 `메시지 관리` 권한이 없거나, 삭제하려는 메시지가 14일이 지났습니다.")
+    except Exception as e:
+        await ctx.send(f"❌ 오류 발생: `{e}`")
 
 if __name__ == "__main__":
     token = os.getenv("TOKEN")
